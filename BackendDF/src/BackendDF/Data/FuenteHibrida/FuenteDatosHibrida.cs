@@ -24,7 +24,7 @@ namespace BackendDF.Data.FuenteHibrida
     ///
     /// Convenciones: C1 recorta lo que deriva del .sav a la ventana de la BD (los macro y lo
     /// externo conservan sus fechas); C2 oculta las cuentas de los grupos 6/7; C3 agrega los
-    /// sectores con <c>Ifi.Segmento</c>.
+    /// sectores con el segmento de cada entidad en cada mes (<c>dbo.IfiPeriodo</c>, db/fase5).
     ///
     /// Si SQL falla se abre un "circuito" y durante <see cref="SqlSettings.SegundosCircuitoAbierto"/>
     /// se sirve solo JSON (con la última ventana conocida); nunca se responde 500 por SQL caído.
@@ -41,7 +41,7 @@ namespace BackendDF.Data.FuenteHibrida
         [
             "C1: los datos del sistema financiero se muestran solo en la ventana de la BD; los cuadros macro y externos conservan las fechas de sus archivos.",
             "C2: las cuentas contingentes (6) y de orden (7) no están en la BD y se omiten.",
-            "C3: los segmentos de cooperativas son los de la BD (Tamaño); difieren de la publicación anterior (ver docs/anexo-segmentos-coop.csv)."
+            "C3: los sectores de cooperativas usan el segmento de la SEPS de cada mes (columna segmento del .sav); difieren de la publicación anterior, que agrupaba por cod_tamaño (ver db/fase5/segmentos_historicos_reporte.md)."
         ];
 
         private readonly IFuenteDatos _json;

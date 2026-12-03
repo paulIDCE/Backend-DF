@@ -145,7 +145,7 @@ namespace BackendDF.Tests
             Assert.Equal(7.0, filas[2].Valores[0]);           // no está en la BD → JSON
         }
 
-        [Theory(DisplayName = "Híbrida: el sector se traduce a tipos y segmentos de Ifi (C3)")]
+        [Theory(DisplayName = "Híbrida: el sector se traduce a tipos y segmentos (C3)")]
         [InlineData("Bancos Privados Grandes", "BP", "1")]
         [InlineData("Sistema Financiero Nacional (privado y eps)", "BP,COOP,MU", "")]
         [InlineData("Coop. Segmento 2", "COOP", "2")]

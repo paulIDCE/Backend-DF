@@ -4,6 +4,8 @@
 > Método: el `.sav` se decodificó con un lector propio en Python (sin dependencias) y cada familia de JSON se cruzó contra él, valor por valor. La base `idce_bco_coop` se inspeccionó en solo lectura y se cruzó contra los mismos JSON.
 >
 > **v3 incorpora las convenciones acordadas por el equipo (§0).** Anexo: [`anexo-segmentos-coop.csv`](anexo-segmentos-coop.csv), con las cooperativas cuyo segmento en BD no cuadra con el de los JSON.
+>
+> **Actualización 2026‑12‑03 (fase 5):** C3 cambia. Los sectores de cooperativas usan el segmento de la SEPS de cada mes (columna `segmento` del `.sav`), guardado en `dbo.IfiPeriodo`. Ver §0.2 y `db/fase5/`.
 
 ---
 
@@ -13,7 +15,7 @@
 |---|---|---|---|
 | C1 | **Solo se migran datos desde 2024‑01.** Todo filtro de período respeta las fechas que existen en la BD (`MIN/MAX(FechaID)` de `B11`, hoy 2024‑01 → 2026‑08) | Ya no es una brecha: la historia 2021‑05 → 2023‑12 de los JSON **deja de mostrarse**, aunque el cuadro se sirva desde JSON. Los meses 2026‑09 → 2027‑01 de los JSON (sin origen) **también se recortan** | ✅ Decidido |
 | C2 | **Se omiten las cuentas de los grupos 6 (contingentes) y 7 (de orden)** | EFI01/SFN01 pierden 10 filas al final del cuadro. EFI06/SFN06 pierden 208 de 1 098 cuentas (~20 % de las filas del árbol). Recomendación en §0.1 | ✅ Decidido (revisable) |
-| C3 | **El segmento de la BD (`Ifi.Segmento`) es la fuente de verdad** | Los agregados *Coop. Segmento 1/2/3* se calculan con `Ifi.Segmento` y **no van a coincidir** con los JSON. Las diferencias quedan documentadas en §0.2 y en el anexo | ✅ Decidido (ver advertencia) |
+| C3 | **Segmento de cooperativas: el de la SEPS de cada mes** (columna `segmento` del `.sav`, en `dbo.IfiPeriodo`). Hasta la fase 5 era `Ifi.Segmento`, fijo y sacado de `Tamaño` | Los agregados *Coop. Segmento 1/2/3* siguen la segmentación por activo de la SEPS mes a mes. **No coinciden** con los JSON del 2026‑10‑13, que agrupan por `cod_tamaño` (§0.2) | ✅ Decidido el 2026‑12‑02 (fase 5; scripts pendientes de ejecutar en el servidor) |
 
 > **Pendiente de confirmar:** C1 se aplica a los cuadros del sistema financiero (sistema, entidad, reportes, rankings). Para los cuadros **macro BCE** (IEA/IEM, desde 2000), que no vienen del `.sav`, se asume que conservan su propio rango.
 
@@ -35,6 +37,20 @@ Dónde se usan en los JSON:
 - **Cambio en el ETL:** el `delete … like '6%' or like '7%'` se reemplaza por `… and cuenta not in ('6','61','64','6401','6402','6403','6404','7','71','74')`.
 
 ### 0.2 Segmento de cooperativas: dónde no cuadra (C3)
+
+> **Actualización 2026‑12‑03 (fase 5).** Se adoptó la recomendación del final de esta sección: `segmento` del `.sav` por mes, guardado en `dbo.IfiPeriodo` (`db/fase5/`). `sp_etl_bce` no se modifica: la carga mensual pasa a `sp_etl_bce_v2`, que guarda el segmento de cada mes. Si en un mes el `.sav` trae un valor inválido (en 2026, unas 95 cooperativas por mes traen las dos primeras letras del nombre, como `CA` o `EM`), se usa el último segmento válido de la cooperativa.
+>
+> **Hallazgo nuevo:** los JSON recibidos el 2026‑10‑13 (los del repositorio hoy: `base_estru_sistema` y `base_balances`) **ya no siguen `segmento`**. Reproducen exacto, en los 32 meses de S1, S2 y S3, la columna **`cod_tamaño`** del mes. Los JSON analizados el 2026‑10‑02 (tabla de abajo) sí seguían `segmento`.
+>
+> | Regla | Meses iguales al JSON del 2026‑10‑13 (S1 / S2 / S3) | Ajuste a los umbrales de activo de la SEPS |
+> |---|---|---|
+> | `segmento` del mes (fase 5) | 0 / 0 / 0 de 32 | 80 % exacto, 12 % a un segmento, 0 % a dos o más, 8 % sin valor |
+> | `cod_tamaño` del mes | 32 / 32 / 32 | 61 % exacto, 35 % a un segmento, 3 % a dos o más |
+> | `Tamaño` (`Ifi.Segmento`, hasta la fase 5) | 2 / 2 / 2 | — |
+>
+> Con la fase 5, Coop. Segmento 1 queda unos 3 400 MUSD por encima del JSON actual (2026‑06: 24 736,07 frente a 21 316,69), S2 unos 300 por debajo y S3 unos 2 900 por debajo. En 2026‑07 y 2026‑08 el JSON de S1 cae a ~2 140, igual que con `Tamaño`. Detalle por mes, arrastres y cambios de segmento: [`db/fase5/segmentos_historicos_reporte.md`](../db/fase5/segmentos_historicos_reporte.md).
+>
+> Lo que sigue es el análisis del 2026‑10‑02, con los JSON de entonces.
 
 **Origen de cada valor:**
 - `sp_etl_bce` arma `Ifi.Segmento` a partir de la columna **`Tamaño`** del `.sav` (Segmento 1…5 / Sin Segmento → 1…5 / 0).
@@ -73,7 +89,7 @@ Con la columna `segmento` del `.sav` se reproducen los JSON **exacto en 31/31 me
 2. Guardarla **por mes** en `IfiPeriodo` (E3).
 3. Opcional: mantener `Ifi.Segmento` como "segmento actual" = último `segmento` del `.sav`.
 
-Mientras no se cambie, el backend aplica C3 y `/api/meta` lo advierte: *"Segmentos de cooperativas según BD (Tamaño); difieren de la publicación anterior; ver anexo"*.
+Hasta la fase 5 el backend agregaba con `Tamaño` y `/api/meta` lo advertía. Desde la fase 5 la advertencia dice: *"C3: los sectores de cooperativas usan el segmento de la SEPS de cada mes (columna segmento del .sav); difieren de la publicación anterior, que agrupaba por cod_tamaño"*.
 
 ---
 
@@ -182,7 +198,7 @@ No hay claves foráneas ni vistas, y no hay SPs de lectura.
 |---|---|---|---|
 | E1 | La historia empieza en 2024‑01 | **No es brecha (C1)**: la ventana de la BD manda | — |
 | E2 | `delete B11Temp where cuenta like '6%' or like '7%'` | **Intencional (C2)**: faltan contingentes y cuentas de orden | Opcional: conservar las 10 cuentas resumen (§0.1) |
-| E3 | `Ifi.Segmento` = `max()` derivado de `Tamaño`, sin historia | **Fuente de verdad por convención (C3)**. Difiere de los JSON en 245 coops (§0.2). Un banco que cambie de tamaño queda en el segmento de su primera carga | Documentado. Si se revisa C3: `IfiPeriodo` con el `segmento` del `.sav` por mes |
+| E3 | `Ifi.Segmento` = `max()` derivado de `Tamaño`, sin historia | **Fuente de verdad por convención (C3)**. Difiere de los JSON en 245 coops (§0.2). Un banco que cambie de tamaño queda en el segmento de su primera carga | **Resuelto en la fase 5**: `dbo.IfiPeriodo` guarda el segmento de cada entidad por mes (bancos: `Tamaño` del mes); `Ifi.Segmento` queda como segmento actual |
 | E4 | El R descarta `DPA_PR`, `Estado` e `IFI` | El catálogo necesita provincia | Mantener esas columnas en `B11Temp` → `IfiPeriodo` |
 | E5 | `Ifi` sin slug de archivo (`BP__PICHINCHA`) | El backend identifica entidades por ese id | **Resuelto en el backend**: `Data/FuenteSql/mapa-entidades.json` (229/229 entidades mapeadas). La BD no se toca |
 | E6 | Solo 5 de ~145 derivadas del `.sav` pasan a `IndicadorData` | Tasas, cartera por segmento y montos (EFI07/08, TEA02) siguen solo en JSON | Agregar códigos a `IndicadorFin`; el SP ya los carga por nombre |
@@ -202,7 +218,7 @@ No hay claves foráneas ni vistas, y no hay SPs de lectura.
 | `base_notas` | Notas de cuadros | 0 % | ❌ | JSON | Migrar tal cual |
 | `entidades_lista` | Catálogo de 229 entidades | 229/229 casan por nombre normalizado | 🟢 229/229 en `Ifi` vía `mapa-entidades.json` | JSON (catálogo) + SQL (datos) | Provincia (E4) |
 | `base_estru_sistema` SFN01‑08: Privado, Bancos G/M/P, MU | Agregados | Saldos: sí | 🟢 cuadra exacto | **SQL** (filas `@CUC`) | — (6/7 fuera por C2) |
-| `base_estru_sistema` SFN01‑08: SFN, PSyS, Coop S1/S2/S3 | Agregados | Saldos: sí | 🟡 calculable con `Ifi.Segmento` | **SQL** (C3) | **No cuadra con los JSON por diseño** (§0.2) |
+| `base_estru_sistema` SFN01‑08: SFN, PSyS, Coop S1/S2/S3 | Agregados | Saldos: sí | 🟡 calculable con el segmento del mes (`IfiPeriodo`, fase 5) | **SQL** (C3) | **No cuadra con los JSON por diseño** (§0.2) |
 | `base_balances` SFN06 (Saldo) | Balance agregado | Saldos: sí | 🟢 | **SQL** (todos los filtros; coops según C3) | AH/AV |
 | `base_balances` SFN06 (AH/AV) | | Calculable | ❌ | JSON | Fórmula AH/AV |
 | `base_cartera` CAR01‑03, TEA01 | Cartera, montos, tasas | Parcial | ❌ (E6) | JSON | CAR03 por rango necesita un insumo externo |
@@ -274,7 +290,7 @@ Contiene 776 CUC. De ellos, 330 son saldos `@…` presentes en el `.sav`. El res
 ## 6. Brechas y preguntas abiertas (priorizadas)
 
 1. **Script R completo.** En `sp_etl_bce` solo aparece la parte que carga saldos a SQL. Las reglas y fórmulas que generaban los JSON siguen sin aparecer. Hay que preguntar a quien escribió ese SP si existe el resto (repos, correo, máquina del analista); ahorraría la mayor parte de la fase 2.
-2. **Segmentación de cooperativas**: resuelta por convención (C3, segmento de la BD). Queda documentado que la columna `segmento` del `.sav` reproduce los JSON y la BD no (§0.2). Decisión de negocio: ¿se mantiene C3 o se adopta `segmento`?
+2. **Segmentación de cooperativas**: decidida el 2026‑12‑02, `segmento` del `.sav` por mes (fase 5). Queda una pregunta para quien publica: los JSON del 2026‑10‑13 agrupan por `cod_tamaño` y los anteriores por `segmento` (§0.2). ¿Qué regla usa hoy la publicación y por qué cambió?
 3. **Origen de 2026‑09 → 2027‑01** en los JSON: deja de importar, porque C1 los recorta. Solo se necesita aclararlo si alguien reclama esos meses.
 4. **Criterio del catálogo** (por qué 229 entidades si `Ifi` tiene 379).
 5. **Fórmulas** de CAMELS, PERLAS, IVF, EFI03/04, AH/AV y S1‑S9.
@@ -399,7 +415,7 @@ Cada cuadro se agrega a la lista **cuando su paridad (§9) llega al 100 %**, sal
 - **Ventana (C1)**: el eje de períodos de **todas** las respuestas del sistema financiero es `[MIN(FechaID), MAX(FechaID)]` de `B11`, hoy 2024‑01 → 2026‑08. Se aplica también a los cuadros que siguen en JSON (EFI03/04, EFI11‑13, AH/AV, REP01 indicadores…). Así no hay series que empiecen en 2021 junto a otras que empiezan en 2024, ni meses 2026‑09+. Excepción: macro BCE (pendiente de confirmar, §0).
 - **Dentro de la ventana**: para filas migradas manda SQL (incluye el 2026‑08 corregido). Para filas no migradas, el valor del JSON; si el JSON no tiene ese mes, `NaN`.
 - **Cuentas 6/7 (C2)**: las filas `@6…`/`@7…` y las ramas 6/7 del árbol EFI06/SFN06 **se ocultan**, para no mezclar en un mismo cuadro valores SQL con valores JSON sin actualizar. Si se cargan las 10 cuentas resumen (§0.1), esas filas vuelven automáticamente.
-- **Segmento (C3)**: los agregados por segmento de coops se calculan con `Ifi.Segmento`. Las filas JSON de esos filtros se usan solo como plantilla.
+- **Segmento (C3)**: los agregados por segmento de coops se calculan con el segmento de cada entidad en cada mes (`dbo.IfiPeriodo`, fase 5). Las filas JSON de esos filtros se usan solo como plantilla.
 - **NULL ≠ 0** (R2/R3): si `B11` no tiene la fila para esa entidad y mes, el valor queda `NaN`, nunca 0.
 - `/api/meta` publica las tres convenciones como advertencias fijas (ventana, cuentas 6/7 omitidas, segmentos según BD).
 - `ObtenerInfoAsync` agrega `sql-b11` a `Fuentes` (desde/hasta, fecha de carga) para que `/api/meta` diga de dónde viene cada dato.
@@ -440,7 +456,7 @@ Hasta que exista `B11Agregado` (paso 5 de §7.2), `sp_Saldos_Agregado` agrega en
 | Bancos Privados Grandes / Medianos / Pequeños | `BP` y `Segmento` 1 / 2 / 3 | ✅ exacto |
 | Asociación Mutualistas… | `TipoEntidad = 'MU'` | ✅ exacto |
 | Sector Financiero Popular y Solidario | `TipoEntidad = 'COOP'` | ❌ +2,2 % (C3) |
-| Coop. Segmento 1 / 2 / 3 | `COOP` y `Segmento` 1 / 2 / 3 | ❌ por diseño (C3, §0.2) |
+| Coop. Segmento 1 / 2 / 3 | `COOP` y segmento del mes 1 / 2 / 3 (`IfiPeriodo`) | ❌ por diseño (C3, §0.2) |
 | (no publicado) | `PU`: BanEcuador, CFN, BEDE | Fuera de todos los filtros, como en los JSON |
 
 ### 8.5 Implementación en el backend (lo que se puede empezar ya)
@@ -571,7 +587,7 @@ Script `tools/paridad.py` (o test de integración .NET):
 
 | Paso | Entregable | Desbloquea |
 |---|---|---|
-| C1 | Revisar con negocio la convención C3 usando el anexo `anexo-segmentos-coop.csv`. Si se cambia a `segmento` del `.sav`, es un ajuste de 2 líneas en `sp_etl_bce` + `IfiPeriodo` | Agregados de coops iguales a lo publicado |
+| C1 | ~~Revisar con negocio la convención C3~~ Hecho en la fase 5 (2026‑12): `segmento` del `.sav` por mes en `IfiPeriodo`; carga con `sp_etl_bce_v2` (`sp_etl_bce` sin cambios) | Agregados de coops por la segmentación de la SEPS de cada mes |
 | C2 | Fórmulas AH/AV, EFI03 (anualizado), EFI04 (fuentes y usos), márgenes EFI02 | SFN06/EFI06 completos, EFI02‑04 |
 | C3 | CAMELS, PERLAS, IVF, S1‑S9 (EFI11‑13, REP01) | Reportes y rankings desde SQL |
 
@@ -598,7 +614,7 @@ Script `tools/paridad.py` (o test de integración .NET):
 |---|---|---|
 | Credenciales `sa` expuestas en el SP | Acceso total a la base | B1 inmediato: rotar y usar un usuario dedicado |
 | Pérdida de historia 2021‑05 → 2023‑12 (C1) | Usuarios que comparaban contra 2021‑2023 ya no lo ven | Decisión tomada; si se necesita, el `.sav` tiene la historia y el ETL es idempotente por mes |
-| Segmentos de coops distintos a lo publicado (C3) | S1 pasa de ~24 800 a ~2 100 MUSD; 87 % del activo cooperativo cambia de grupo | Advertencia en `/api/meta`, anexo con el detalle; revisar C3 (C1 de §10) |
+| Segmentos de coops distintos a lo publicado (C3) | Con la fase 5, S1 ≈ +3 400 MUSD y S3 ≈ −2 900 MUSD frente a los JSON del 2026‑10‑13, que agrupan por `cod_tamaño` | Advertencia en `/api/meta`; confirmar con quien publica qué regla usa (§6, pregunta 2) |
 | Filas 6/7 ocultas (C2) | EFI01/SFN01 sin contingentes ni orden | Cargar las 10 cuentas resumen (§0.1) |
 | `B11` indexada por fecha primero | Lecturas por entidad lentas | Índice `IX_B11_Ifi` o columnstore |
 | SQL caído | API sin datos | Fallback a JSON en `FuenteDatosHibrida` |
