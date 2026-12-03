@@ -124,6 +124,9 @@ namespace BackendDF.Logic.Dominio
         public static string? SinHistoriaVisible(string? hasta, IReadOnlyList<string> periodos) =>
             hasta is null || periodos.Count == 0 || string.CompareOrdinal(hasta, periodos[0]) < 0 ? null : hasta;
 
+        /// <summary><c>YYYY-MM</c> más N meses.</summary>
+        public static string SumarMeses(string mensual, int meses) => RestarMeses(mensual, -meses);
+
         /// <summary><c>YYYY-MM</c> menos N meses.</summary>
         public static string RestarMeses(string mensual, int meses)
         {

@@ -100,6 +100,55 @@ namespace BackendDF.Tests
         }
     }
 
+    /// <summary>
+    /// Como <see cref="FactSqlAttribute"/>, pero además se omite si la BD no tiene el precálculo de la
+    /// fase 4 (db/fase4/01 y 02) con una carga LISTA para la firma actual de B11.
+    /// </summary>
+    public sealed class FactSqlFase4Attribute : FactAttribute
+    {
+        /// <summary>Cadena "DefaultConnection" de src/BackendDF (appsettings o user-secrets).</summary>
+        public static string Cadena()
+        {
+            var raiz = Path.GetDirectoryName(ApiFactory.RutaDatos())!;
+            return new ConfigurationBuilder()
+                .AddJsonFile(Path.Combine(raiz, "appsettings.json"), optional: true)
+                .AddJsonFile(Path.Combine(raiz, "appsettings.Development.json"), optional: true)
+                .AddUserSecrets<Program>(optional: true)
+                .Build().GetConnectionString("DefaultConnection") ?? string.Empty;
+        }
+
+        private static readonly Lazy<string?> Motivo = new(() =>
+        {
+            if (SqlApiFactory.MotivoOmision.Value is { } motivo)
+                return motivo;
+            try
+            {
+                using var conexion = new SqlConnection(Cadena());
+                conexion.Open();
+                using var comando = new SqlCommand(
+                    "SELECT CASE WHEN OBJECT_ID('api.ObtenerEstadoCalculo') IS NULL THEN -1 " +
+                    "ELSE (SELECT COUNT(*) FROM dbo.CargaCalculo AS c CROSS JOIN api.vVentana AS v " +
+                    "WHERE c.Estado = 'LISTA' AND c.FirmaB11 = v.Firma) END", conexion) { CommandTimeout = 60 };
+                return (int)comando.ExecuteScalar()! switch
+                {
+                    < 0 => "La BD aún no tiene el precálculo (db/fase4/01 y 02).",
+                    0 => "No hay una carga precalculada LISTA para la firma actual (api.CalcularCuadros).",
+                    _ => null
+                };
+            }
+            catch (Exception ex)
+            {
+                return $"BD no disponible: {ex.GetBaseException().Message}";
+            }
+        });
+
+        public FactSqlFase4Attribute()
+        {
+            if (Motivo.Value is { } motivo)
+                Skip = motivo;
+        }
+    }
+
     [CollectionDefinition(Nombre)]
     public sealed class ColeccionSql : ICollectionFixture<SqlApiFactory>
     {
@@ -348,6 +397,90 @@ namespace BackendDF.Tests
             var meta = await Get("/api/meta");
             Assert.Contains("sql-bco_coop", meta.GetRawText(), StringComparison.Ordinal);
             Assert.Contains("catalogo-cuadros", meta.GetRawText(), StringComparison.Ordinal);
+        }
+
+        [FactSqlFase4(DisplayName = "Fase 4: el precalculado es idéntico al cálculo en vivo (EFI06 horizontal de Pichincha, SFN01 nacional)")]
+        public async Task Fase4PrecalculoIgualAlVivo()
+        {
+            var repo = new BackendDF.Data.Repositorios.BcoCoopRepositorioSql(FactSqlFase4Attribute.Cadena(), 180);
+            var ventana = await repo.ObtenerVentanaAsync(default);
+            var estado = await repo.ObtenerEstadoCalculoAsync(ventana.Firma, default);
+            Assert.NotNull(estado.CargaLista);
+            var carga = estado.CargaLista!.Value;
+            var comparados = 0;
+
+            const string horizontal = "Análisis Horizontal (%)";
+            if (estado.CuadrosVigentes.Contains("EFI06", StringComparer.OrdinalIgnoreCase))
+            {
+                var vivo = (await repo.ObtenerValoresCuadroEntidadesAsync("EFI06", [260], horizontal, default))[260];
+                var pre = BackendDF.Data.Repositorios.SeriesBd.DesdePrecalculo(
+                    await repo.ObtenerValoresPrecalculadosAsync(carga, "EFI06", [260], horizontal, default));
+                comparados += Iguales(vivo, pre);
+            }
+
+            const string nacional = "Sistema Financiero Nacional (privado y eps)";
+            if (estado.CuadrosVigentes.Contains("SFN01", StringComparer.OrdinalIgnoreCase))
+            {
+                var vivo = (await repo.ObtenerCuadroSectorAsync("SFN01", ["BP", "COOP", "MU"], null, null, default)).Valores;
+                var pre = BackendDF.Data.Repositorios.SeriesBd.DesdePrecalculo(
+                    await repo.ObtenerValoresPrecalculadosAsync(carga, "SFN01", [estado.Sectores[nacional]], null, default));
+                comparados += Iguales(vivo, pre);
+            }
+
+            Assert.True(comparados > 0, "No había cuadros vigentes para comparar.");
+        }
+
+        [FactSqlFase4(DisplayName = "Fase 4: la lectura de toda la entidad trae las mismas series que la de cada cuadro (Pichincha)")]
+        public async Task Fase4EntidadDeUnaVez()
+        {
+            var repo = new BackendDF.Data.Repositorios.BcoCoopRepositorioSql(FactSqlFase4Attribute.Cadena(), 180);
+            var ventana = await repo.ObtenerVentanaAsync(default);
+            var estado = await repo.ObtenerEstadoCalculoAsync(ventana.Firma, default);
+            var carga = estado.CargaLista!.Value;
+            var cuadros = estado.CuadrosVigentes.Where(c => c.StartsWith("EFI", StringComparison.OrdinalIgnoreCase))
+                .Order(StringComparer.OrdinalIgnoreCase).ToList();
+            Assert.NotEmpty(cuadros);
+
+            var paquete = await repo.ObtenerSeriesGuardadasAsync(carga, cuadros, 260, default);
+
+            Assert.Equal(cuadros.Count, paquete.Count);
+            var series = 0;
+            foreach (var cuadro in cuadros)
+            {
+                static string Clave(BackendDF.Data.Repositorios.SeriePrecalculadaBd s) =>
+                    $"{s.Unidad}|{s.IdSub}|{s.FilaId}|{s.Desde}|{string.Join(',', s.Valores.Select(v => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture)))}";
+                var solo = (await repo.ObtenerValoresPrecalculadosAsync(carga, cuadro, [260], null, default)).Select(Clave).Order().ToList();
+                var juntas = paquete[cuadro].Select(s => Clave(s.Leer())).Order().ToList();
+                Assert.Equal(solo, juntas);
+                series += solo.Count;
+            }
+            Assert.True(series > 0, "Pichincha no tiene series precalculadas.");
+        }
+
+        /// <summary>
+        /// Mismos valores en cada código y mes (NaN = sin valor en ambos), salvo redondeo de punto flotante: el
+        /// propio cálculo en vivo cambia el último dígito binario entre ejecuciones (SQL Server suma en paralelo).
+        /// Devuelve los valores comparados.
+        /// </summary>
+        private static int Iguales(BackendDF.Data.Repositorios.SeriesBd vivo, BackendDF.Data.Repositorios.SeriesBd pre)
+        {
+            static double En(BackendDF.Data.Repositorios.SeriesBd s, string codigo, string periodo)
+            {
+                var i = Array.IndexOf(s.Periodos, periodo);
+                return i >= 0 && s.TryObtener(codigo, out var v) ? v[i] : double.NaN;
+            }
+
+            var periodos = vivo.Periodos.Union(pre.Periodos).ToList();
+            var n = 0;
+            foreach (var codigo in vivo.Codigos.Union(pre.Codigos))
+                foreach (var periodo in periodos)
+                {
+                    double a = En(vivo, codigo, periodo), b = En(pre, codigo, periodo);
+                    Assert.True(a.Equals(b) || Math.Abs(a - b) <= 1e-9 * (Math.Abs(a) + Math.Abs(b)) + 1e-9,
+                        $"Fila {codigo}, {periodo}: en vivo {a:R}, precalculado {b:R}");
+                    n++;
+                }
+            return n;
         }
     }
 }

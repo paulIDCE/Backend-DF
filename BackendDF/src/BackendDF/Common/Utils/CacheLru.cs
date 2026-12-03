@@ -23,6 +23,46 @@ namespace BackendDF.Common.Utils
             get { lock (_lock) return _mapa.Count; }
         }
 
+        /// <summary>Valor ya cargado con éxito (no espera cargas en curso ni crea entradas).</summary>
+        public bool TryObtener(string clave, out TValor? valor)
+        {
+            lock (_lock)
+            {
+                if (_mapa.TryGetValue(clave, out var nodo) && nodo.Value.Valor is { IsValueCreated: true } lazy
+                    && lazy.Value.IsCompletedSuccessfully)
+                {
+                    _orden.Remove(nodo);
+                    _orden.AddFirst(nodo);
+                    valor = lazy.Value.Result;
+                    return true;
+                }
+            }
+            valor = null;
+            return false;
+        }
+
+        /// <summary>Guarda un valor ya calculado (reemplaza el que hubiera).</summary>
+        public void Guardar(string clave, TValor valor)
+        {
+            var lazy = new Lazy<Task<TValor>>(Task.FromResult(valor));
+            _ = lazy.Value;
+            lock (_lock)
+            {
+                if (_mapa.TryGetValue(clave, out var anterior))
+                {
+                    _orden.Remove(anterior);
+                    _mapa.Remove(clave);
+                }
+                _mapa[clave] = _orden.AddFirst((clave, lazy));
+                while (_mapa.Count > _capacidad)
+                {
+                    var ultimo = _orden.Last!;
+                    _orden.RemoveLast();
+                    _mapa.Remove(ultimo.Value.Clave);
+                }
+            }
+        }
+
         public async Task<TValor> ObtenerAsync(string clave, Func<Task<TValor>> cargar)
         {
             Lazy<Task<TValor>> lazy;

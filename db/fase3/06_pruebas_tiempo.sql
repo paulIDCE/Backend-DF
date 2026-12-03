@@ -8,7 +8,7 @@ USE idce_bco_coop;
 GO
 SET NOCOUNT ON;
 
-DECLARE @fallas int = 0, @n int, @x float, @y float;
+DECLARE @fallas int = 0, @n int, @x float, @y float, @z float;
 DECLARE @AH nvarchar(80) = N'Análisis Horizontal (%)';
 DECLARE @ve TABLE (IFIID int, CuadroFilaID int, Periodo char(7), Valor float);
 DECLARE @vs TABLE (CuadroFilaID int, Periodo char(7), Valor float);
@@ -49,9 +49,12 @@ DELETE FROM @ve;
 INSERT INTO @ve EXEC api.ObtenerValoresCuadroEntidades @CuadroID = 'EFI04', @IFIIDs = '260';
 SELECT @x = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
 WHERE f.Etiqueta = N'ACTIVO' AND REPLACE(UPPER(f.Grupo), N'Ó', N'O') = N'VARIACION MENSUAL' AND v.Periodo = '2026-06';
-SELECT @n = COUNT(*) FROM @ve WHERE Periodo = '2024-01';
+-- 2024-01 es el primer mes de B11: sin valor en toda fila con operación en el tiempo. Solo INGRESOS, GASTOS e
+-- INGRESOS − GASTOS (niveles de las cuentas 5 y 4, desde 11_fuentes_usos.sql) lo tienen, igual que en el JSON.
+SELECT @n = COUNT(*) FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+WHERE v.Periodo = '2024-01' AND NOT (f.Grupo = N'RESULTADOS' AND f.Etiqueta IN (N'INGRESOS', N'GASTOS', N'INGRESOS - GASTOS'));
 IF ABS(@x - (-341.04)) < 0.005 AND @n = 0
-    PRINT N'OK    6 EFI04 variación mensual ACTIVO Pichincha 2026-06 = −341,04; 2024-01 sin valor';
+    PRINT N'OK    6 EFI04 variación mensual ACTIVO Pichincha 2026-06 = −341,04; 2024-01 sin valor (salvo los niveles de RESULTADOS)';
 ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 6 EFI04 ACTIVO: ', @x, N'; valores de 2024-01: ', @n); END
 
 DELETE FROM @ve;
@@ -119,6 +122,96 @@ BEGIN
 END
 ELSE
     PRINT N'AVISO 12‑15 omitidas: falta ejecutar 07_formulas_sin_nota.sql';
+
+/* ---------- 5. Anualizados validados con los saldos de la BD (09_anualizados_bd.sql) ---------- */
+IF EXISTS (SELECT 1 FROM dbo.CuadroFila WHERE CuadroID = 'EFI03' AND Codigo = '@5406A' AND Calculo = 'SUMA')
+BEGIN
+    DELETE FROM @ve;
+    INSERT INTO @ve EXEC api.ObtenerValoresCuadroEntidades @CuadroID = 'EFI03', @IFIIDs = '260';
+    SELECT @x = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.Codigo = '@5406A' AND v.Periodo = '2026-06';
+    SELECT @y = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.Codigo = '@5301A' AND v.Periodo = '2026-07';
+    IF ABS(@x - 165.506) < 0.0001 AND ABS(@y - 70.534) < 0.0001
+        PRINT N'OK   16 EFI03 Pichincha: @5406A 2026-06 = 165,506 y @5301A 2026-07 = 70,534 (anualizados)';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 16 EFI03 anualizados de la BD: ', @x, N' / ', @y); END
+
+    DELETE FROM @vs;
+    INSERT INTO @vs EXEC api.ObtenerValoresCuadroSector @CuadroID = 'SFN03', @TiposEntidad = 'BP,COOP,MU';
+    SELECT @x = v.Valor FROM @vs v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.Codigo = '@5406A' AND v.Periodo = '2026-06';
+    IF ABS(@x - 767.3342) < 0.0001
+        PRINT N'OK   17 SFN03 sistema @5406A 2026-06 = 767,3342';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 17 SFN03 @5406A: ', @x); END
+
+    SELECT @n = COUNT(*) FROM dbo.CuadroFila WHERE CuadroID IN ('EFI03', 'SFN03') AND Calculo = 'JSON';
+    IF @n = 0 PRINT N'OK   18 EFI03 y SFN03 ya no tienen filas en JSON';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 18 EFI03/SFN03 con ', @n, N' filas en JSON'); END
+END
+ELSE
+    PRINT N'AVISO 16‑18 omitidas: falta ejecutar 09_anualizados_bd.sql';
+
+/* ---------- 6. Saldos de depósitos y sus tasas (10_depositos.sql) ---------- */
+IF EXISTS (SELECT 1 FROM dbo.CuadroFila WHERE CuadroID = 'CAR04' AND Etiqueta = N'OBLIGACIONES CON EL PÚBLICO' AND Calculo = 'SUMA')
+BEGIN
+    DELETE FROM @ve;
+    INSERT INTO @ve EXEC api.ObtenerValoresCuadroEntidades @CuadroID = 'EFI10', @IFIIDs = '260';
+    SELECT @x = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.Codigo = 'SB011' AND v.Periodo = '2026-06';
+    SELECT @y = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.Codigo = 'tasa_SB2101' AND v.Periodo = '2026-06';
+    IF ABS(@x - 18389.7371) < 0.0001 AND ABS(@y - 9.8438) < 0.00005
+        PRINT N'OK   19 EFI10 Pichincha 2026-06: SB011 = 18 389,7371 (2101 + 2102 + 2103) y tasa_SB2101 = 9,8438';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 19 EFI10 depósitos: ', @x, N' / ', @y); END
+
+    DELETE FROM @vs;
+    INSERT INTO @vs EXEC api.ObtenerValoresCuadroSector @CuadroID = 'CAR04', @TiposEntidad = 'BP';
+    SELECT @x = v.Valor FROM @vs v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.CuadroID = 'CAR04' AND f.Etiqueta = N'DEPÓSITOS A CORTO PLAZO (Saldo)' AND v.Periodo = '2026-06';
+    SELECT @y = v.Valor FROM @vs v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID WHERE f.CuadroID = 'CAR04' AND f.Etiqueta = N'OBLIGACIONES CON EL PÚBLICO (%)' AND v.Periodo = '2026-06';
+    IF ABS(@x - 61383.9679) < 0.0001 AND ABS(@y - 11.5781) < 0.00005
+        PRINT N'OK   20 CAR04 sector privado 2026-06: corto plazo = 61 383,9679 y tasa de obligaciones = 11,5781';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 20 CAR04 sector privado: ', @x, N' / ', @y); END
+
+    SELECT @n = COUNT(*) FROM dbo.CuadroFila
+    WHERE CuadroID IN ('CAR04', 'EFI10') AND Calculo = 'JSON'
+      AND NOT (Grupo = N'MONTO DE OPERACIONES PASIVAS (FLUJOS)' OR Etiqueta LIKE N'MOP - %' OR Etiqueta LIKE N'NUM - %' OR Etiqueta LIKE N'USD - %');
+    IF @n = 0 PRINT N'OK   21 CAR04 y EFI10: solo los flujos (MOP, NUM, USD) siguen en JSON';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 21 CAR04/EFI10: ', @n, N' saldos o tasas siguen en JSON'); END
+END
+ELSE
+    PRINT N'AVISO 19‑21 omitidas: falta ejecutar 10_depositos.sql';
+
+/* ---------- 7. Fuentes y usos con la operación por término (03 + 11_fuentes_usos.sql) ---------- */
+-- El JSON publica los totales como suma de valores ya redondeados (270,49 y 1 228,62); la BD da el valor exacto.
+IF COL_LENGTH('dbo.CuadroFilaTermino', 'Operacion') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM dbo.CuadroFila WHERE CuadroID = 'EFI04' AND Grupo = N'FUENTES' AND Calculo = 'SUMA')
+BEGIN
+    DELETE FROM @ve;
+    INSERT INTO @ve EXEC api.ObtenerValoresCuadroEntidades @CuadroID = 'EFI04', @IFIIDs = '260';
+    SELECT @x = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'EFI04' AND f.Grupo = N'FUENTES' AND f.Etiqueta = N'ACTIVO' AND v.Periodo = '2026-06';
+    SELECT @y = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'EFI04' AND f.Grupo = N'USOS' AND f.Etiqueta = N'TOTAL USOS' AND v.Periodo = '2026-06';
+    SELECT @n = COUNT(*) FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'EFI04' AND f.Grupo = N'FUENTES' AND v.Periodo = '2024-01';
+    -- INGRESOS es el nivel de la cuenta 5: sí tiene valor en el primer mes (JSON 188,9437).
+    SELECT @z = v.Valor FROM @ve v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'EFI04' AND f.Grupo = N'RESULTADOS' AND f.Etiqueta = N'INGRESOS' AND v.Periodo = '2024-01';
+    IF ABS(@x - 270.4801) < 0.0001 AND ABS(@y - 1228.6174) < 0.0001 AND @n = 0 AND ABS(@z - 188.9437) < 0.0001
+        PRINT N'OK   22 EFI04 Pichincha 2026-06: FUENTES ACTIVO = 270,4801 y TOTAL USOS = 1 228,6174; 2024-01: FUENTES sin valor, INGRESOS = 188,9437';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 22 EFI04 fuentes y usos: ', @x, N' / ', @y, N' / FUENTES 2024-01: ', @n, N' / INGRESOS 2024-01: ', @z); END
+
+    DELETE FROM @vs;
+    INSERT INTO @vs EXEC api.ObtenerValoresCuadroSector @CuadroID = 'SFN04', @TiposEntidad = 'BP';
+    SELECT @x = v.Valor FROM @vs v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'SFN04' AND f.Grupo = N'FUENTES' AND f.Etiqueta = N'ACTIVO' AND v.Periodo = '2026-06';
+    SELECT @y = v.Valor FROM @vs v JOIN dbo.CuadroFila f ON f.CuadroFilaID = v.CuadroFilaID
+    WHERE f.CuadroID = 'SFN04' AND f.Etiqueta = N'RESULTADOS + FUENTES - USOS' AND v.Periodo = '2026-06';
+    IF ABS(@x - 1404.0597) < 0.0001 AND ABS(@y - 2282.0467) < 0.0001
+        PRINT N'OK   23 SFN04 sector privado 2026-06: FUENTES ACTIVO = 1 404,0597 y RESULTADOS + FUENTES - USOS = 2 282,0467';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 23 SFN04 sector privado: ', @x, N' / ', @y); END
+
+    SELECT @n = COUNT(*) FROM dbo.CuadroFila WHERE CuadroID IN ('EFI04', 'SFN04') AND Calculo = 'JSON';
+    IF @n = 0 PRINT N'OK   24 EFI04 y SFN04 ya no tienen filas en JSON';
+    ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA 24 EFI04/SFN04 con ', @n, N' filas en JSON'); END
+END
+ELSE
+    PRINT N'AVISO 22‑24 omitidas: falta ejecutar 03 (operación por término) y 11_fuentes_usos.sql';
 
 /* ---------- Resumen: filas que siguen en JSON por cuadro ---------- */
 PRINT N'';
