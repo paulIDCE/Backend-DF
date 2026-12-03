@@ -524,6 +524,16 @@ Mismos SPs 1:1 con `IFuenteDatos` que proponía v1 (`sp_Entidades_Listar`, `sp_C
   - Se llama `fuenteDatos` y no `origen` porque `GET /api/cuadros` ya usa `origen` para macro / sistema / entidad.
 - **Rankings:** no cambian. Trabajan con saldos y participaciones; un vacío cuenta como 0, como en el original.
 
+**Rendimiento (2026‑11‑12).** Requisito: un cuadro servido desde la BD responde igual o más rápido que desde el JSON. Mediciones en [`docs/rendimiento/`](rendimiento/README.md).
+
+- **Atajos en el backend (etapa 1a):**
+  - Caché de cuadros del tamaño del uso real (`Datos:MaxCuadrosEnCache`).
+  - Cuadro armado en caché.
+  - Sin SP para cuadros que salen 100 % del JSON, y sin leer el JSON en los que salen 100 % de la BD.
+  - Revisión de la firma en segundo plano.
+  - Resultado: en caliente queda a la par del JSON (1,01×; antes 5,5×).
+- **Precálculo (etapa 1b, [`db/fase4/`](../db/fase4/README.md)):** después de cada carga los cuadros se calculan una vez y se guardan en `dbo.CuadroValor`; las peticiones solo leen. Se activa con `Datos:Sql:Precalculo:Habilitado`. Resuelve el frío, que sin esto es unas 3 veces más lento que el JSON.
+
 ---
 
 ## 9. Validación de paridad (el JSON como oráculo)

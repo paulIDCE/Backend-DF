@@ -228,11 +228,41 @@ namespace BackendDF.Tests
 
             repo.Ventana = repo.Ventana with { Firma = "f2" };
             reloj.Avanzar(TimeSpan.FromMinutes(11));
+            await fuente.ObtenerFilasAsync(consulta, default);      // plazo vencido: sigue con el contexto vigente
+            Assert.Equal(1, repo.LlamadasSaldosEntidad);
+            await fuente.RevisionEnCurso;                            // la revisión corre en segundo plano
+
             await fuente.ObtenerFilasAsync(consulta, default);
             var v2 = await fuente.ObtenerVersionDatosAsync(default);
 
             Assert.Equal(2, repo.LlamadasSaldosEntidad);
             Assert.True(v2 > v1);
+        }
+
+        [Fact(DisplayName = "Híbrida: con el plazo vencido la petición no espera la revisión de la ventana")]
+        public async Task RevisionEnSegundoPlano()
+        {
+            var repo = new RepositorioFalso();
+            var reloj = new RelojFalso();
+            var fuente = Crear(new FuenteFalsa { Filas = [Fila("EFI01", cuc: "@1", valores: [9, 9, 9])] }, repo, reloj);
+            var consulta = new ConsultaFilas(TipoCuadro.Entidad, "EFI01", null, "BP__X", null);
+            await fuente.ObtenerFilasAsync(consulta, default);      // primera carga: sí espera la ventana
+
+            repo.Bloqueo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            repo.EntradaVentana = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            reloj.Avanzar(TimeSpan.FromMinutes(11));
+
+            var filas = await fuente.ObtenerFilasAsync(consulta, default).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal([1.0, 2.0, 3.0], filas[0].Valores);         // respondió con el contexto vigente
+            await repo.EntradaVentana.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(2, repo.LlamadasVentana);                   // la revisión arrancó…
+            Assert.False(fuente.RevisionEnCurso.IsCompleted);        // …y sigue esperando a la BD
+
+            await fuente.ObtenerFilasAsync(consulta, default).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(2, repo.LlamadasVentana);                   // no se lanza una segunda revisión
+
+            repo.Bloqueo.SetResult();
+            await fuente.RevisionEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
         [Fact(DisplayName = "Mapa de entidades: IFIID desalineado se resuelve por RUC; RUC ausente queda fuera")]
@@ -313,6 +343,87 @@ namespace BackendDF.Tests
             Assert.All(filas[3].Valores, v => Assert.True(double.IsNaN(v)));                     // pendiente sin JSON
             Assert.Equal(1, filas[0].NivelJerarquia);
             Assert.Equal(0, repo.LlamadasSaldosEntidad);                                          // no usa la ruta de Fase 1
+        }
+
+        [Theory(DisplayName = "Catálogo: sin filas pendientes no lee el JSON; con pendientes o sin conteos, sí")]
+        [InlineData(0, 0)]
+        [InlineData(3, 1)]
+        [InlineData(null, 1)]
+        public async Task CatalogoSinPendientesNoLeeJson(int? filasJson, int lecturasJson)
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("EFI01") with { FilasJson = filasJson }] };
+            repo.Calculados["EFI01"] = new CuadroCalculadoBd([FilaCat(1, "@1", "ACTIVO", "SUMA")],
+                Series(("1", "2024-01", 5), ("1", "2024-02", 6), ("1", "2024-03", 7)));
+            var json = new FuenteFalsa { Filas = [Fila("EFI01", cuc: "@1", valores: [9, 9, 9])] };
+            var fuente = Crear(json, repo);
+
+            var filas = await fuente.ObtenerFilasAsync(new ConsultaFilas(TipoCuadro.Entidad, "EFI01", null, "BP__X", null), default);
+
+            Assert.Equal(lecturasJson, json.LlamadasFilas);
+            Assert.Equal([5.0, 6.0, 7.0], filas.Single().Valores);   // mismo resultado con o sin leer el JSON
+            Assert.Equal(OrigenDatos.Bd, filas.Single().Origen);
+        }
+
+        [Fact(DisplayName = "Catálogo: el cuadro armado se reutiliza; la ruta de respaldo (SP caído) no se guarda")]
+        public async Task CatalogoArmadoEnCache()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("EFI01")], FallaCuadros = true };
+            repo.Calculados["EFI01"] = new CuadroCalculadoBd([FilaCat(1, "@1", "ACTIVO", "SUMA")],
+                Series(("1", "2024-01", 5), ("1", "2024-02", 6), ("1", "2024-03", 7)));
+            var reloj = new RelojFalso();
+            var fuente = Crear(new FuenteFalsa { Filas = [Fila("EFI01", cuc: "@1", valores: [9, 9, 9])] }, repo, reloj);
+            var consulta = new ConsultaFilas(TipoCuadro.Entidad, "EFI01", null, "BP__X", null);
+
+            var respaldo = await fuente.ObtenerFilasAsync(consulta, default);
+            Assert.Equal(OrigenDatos.Json, respaldo.Single().Origen); // SP caído: circuito abierto, valor del JSON
+
+            repo.FallaCuadros = false;
+            reloj.Avanzar(TimeSpan.FromSeconds(61));                   // se cierra el circuito
+            var primera = await fuente.ObtenerFilasAsync(consulta, default);
+            var segunda = await fuente.ObtenerFilasAsync(consulta, default);
+
+            Assert.Equal([5.0, 6.0, 7.0], primera.Single().Valores);  // ya no el respaldo
+            Assert.Same(primera, segunda);                             // armado una sola vez
+        }
+
+        [Fact(DisplayName = "Catálogo: cuadro sin filas con fórmula no llama al SP de valores y cachea la plantilla por variante")]
+        public async Task CatalogoSoloPendientesUsaPlantilla()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("EFI08", tipo: "CarteraEntidad") with { FilasBd = 0, FilasJson = 1 }] };
+            repo.Calculados["EFI08"] = new CuadroCalculadoBd([FilaCat(1, "pro_cor", "Corporativo", "JSON", idSub: "Productivo")], SeriesBd.Vacia);
+            var json = new FuenteFalsa { Filas = [Fila("EFI08", cuc: "pro_cor", id: "Productivo", valores: [1, 2, 3])] };
+            var fuente = Crear(json, repo);
+            var consulta = new ConsultaFilas(TipoCuadro.CarteraEntidad, "EFI08", null, "BP__X", "Productivo");
+
+            var fila = (await fuente.ObtenerFilasAsync(consulta, default)).Single();
+            await fuente.ObtenerFilasAsync(consulta, default);
+
+            Assert.Equal([2.0, 3.0], fila.Valores[..2]);              // valores del JSON en la ventana, como antes
+            Assert.True(double.IsNaN(fila.Valores[2]));
+            Assert.Equal(OrigenDatos.Json, fila.Origen);
+            Assert.Equal(0, repo.LlamadasCuadro);                     // sin SP de valores
+            Assert.Equal(1, repo.LlamadasPlantilla);                  // plantilla una vez por variante
+            Assert.Equal("*", repo.UltimaVariante);
+        }
+
+        [Theory(DisplayName = "Catálogo: clave de variante de un sector igual que api.ObtenerCuadroSector")]
+        [InlineData(new[] { "MU", "BP", "COOP" }, null, "BP,COOP,MU")]
+        [InlineData(new[] { "coop" }, new[] { 2 }, "COOP:2")]
+        [InlineData(new[] { "BP" }, new[] { 3, 1 }, "BP:1,3")]
+        public void ClaveSector(string[] tipos, int[]? segmentos, string esperada) =>
+            Assert.Equal(esperada, FuenteDatosHibrida.ClaveSector(new ReglaSector(tipos, segmentos)));
+
+        [Fact(DisplayName = "Catálogo: balance de una entidad sin balance JSON sigue consultando el JSON (mismo error que antes)")]
+        public async Task CatalogoSinBalanceConsultaJson()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("EFI06", tipo: "BalancesEntidad") with { FilasJson = 0 }] };
+            repo.Calculados["EFI06"] = new CuadroCalculadoBd([FilaCat(1, "@1", "ACTIVO", "SUMA")], Series(("1", "2024-01", 5)));
+            var json = new FuenteFalsa { Filas = [] };              // BP__X no tiene balance (TieneBalance = false)
+            var fuente = Crear(json, repo);
+
+            await fuente.ObtenerFilasAsync(new ConsultaFilas(TipoCuadro.BalancesEntidad, "EFI06", null, "BP__X", "Saldo Millones USD"), default);
+
+            Assert.Equal(1, json.LlamadasFilas);
         }
 
         [Fact(DisplayName = "Catálogo: cuadro con FechasJson conserva el eje del JSON")]
@@ -413,6 +524,20 @@ namespace BackendDF.Tests
             // Sin notas pedidas no se agrega la nota.
             dto = await servicio.ObtenerAsync("EFI11", new ParametrosCuadro(null, "BP__X", null, null, null, null, Notas: false), default);
             Assert.Empty(dto.Notas);
+        }
+
+        [Theory(DisplayName = "Catálogo: la operación por término (fuentes y usos) también marca el primer mes sin historia")]
+        [InlineData("ALZA_1", "2024-01")]
+        [InlineData("BAJA_1", "2024-01")]
+        [InlineData("VARIACION_1", "2024-01")]
+        [InlineData(null, null)]
+        public void SinHistoriaPorTermino(string? operacionTermino, string? esperado)
+        {
+            var fila = FilaCat(1, null, "ACTIVO", "SUMA", grupo: "FUENTES") with { OperacionTermino = operacionTermino };
+            Assert.Equal(esperado, fila.SinHistoriaHasta("2024-01"));
+
+            // La más larga de las dos manda: un término a 1 mes no acorta una operación de fila a 12.
+            Assert.Equal("2024-12", (fila with { OperacionN = "VARIACION_12" }).SinHistoriaHasta("2024-01"));
         }
 
         [Fact(DisplayName = "Catálogo: REP01 también marca las cuentas sin historia previa")]
@@ -580,14 +705,353 @@ namespace BackendDF.Tests
         }
 
         // ---------------------------------------------------------------------------------
+        // Precálculo (fase 4). En las pruebas el precalculado (5, 6, 7) difiere a propósito del
+        // cálculo en vivo (1, 2, 3) para saber qué ruta se usó; en la BD real son iguales.
+        // ---------------------------------------------------------------------------------
+
+        private const string Nacional = "Sistema Financiero Nacional (privado y eps)";
+
+        private static EstadoCalculoBd Estado(int? carga, params string[] vigentes) =>
+            new(carga, carga is null ? null : new DateTime(2026, 10, 1, 0, 0, 0, DateTimeKind.Utc), carga, "f1",
+                carga is null ? null : "LISTA", null, null, null, false, vigentes, new Dictionary<string, int> { [Nacional] = 1 });
+
+        private static PrecalculoSettings ConPrecalculo(bool calcular = false) => new() { Habilitado = true, Calcular = calcular };
+
+        private static ConsultaFilas Consulta(string cuadro) => new(TipoCuadro.Entidad, cuadro, null, "BP__X", null);
+
+        private static RepositorioFalso RepoPrecalculo(params string[] cuadros)
+        {
+            var repo = new RepositorioFalso { Cuadros = [.. cuadros.Select(c => CuadroCat(c) with { FilasBd = 1, FilasJson = 0 })] };
+            foreach (var c in cuadros)
+            {
+                repo.Calculados[c] = new CuadroCalculadoBd([FilaCat(1, "@1", "ACTIVO", "SUMA")],
+                    Series(("1", "2024-01", 1), ("1", "2024-02", 2), ("1", "2024-03", 3)));
+                repo.Precalculados[c] = [new SeriePrecalculadaBd(260, "", 1, "2024-01", [5, 6, 7])];
+            }
+            return repo;
+        }
+
+        [Fact(DisplayName = "Precálculo: un cuadro vigente se lee ya calculado, sin el SP en vivo")]
+        public async Task PrecalculoVigente()
+        {
+            var repo = RepoPrecalculo("EFI01");
+            repo.EstadoCalculo = Estado(7, "EFI01");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo());
+
+            var fila = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default)).Single();
+
+            Assert.Equal([5.0, 6.0, 7.0], fila.Valores);
+            Assert.Equal(OrigenDatos.Bd, fila.Origen);
+            Assert.Equal(0, repo.LlamadasCuadro);
+            Assert.Equal(7, repo.UltimaCargaLeida);
+            Assert.Equal(0, repo.LlamadasCalcular);
+        }
+
+        [Theory(DisplayName = "Precálculo: deshabilitado o cuadro no vigente → cálculo en vivo, como antes")]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public async Task PrecalculoNoSeUsa(bool habilitado, bool vigente)
+        {
+            var repo = RepoPrecalculo("EFI01");
+            repo.EstadoCalculo = vigente ? Estado(7, "EFI01") : Estado(7);
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: new PrecalculoSettings { Habilitado = habilitado, Calcular = false });
+
+            var fila = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default)).Single();
+
+            Assert.Equal([1.0, 2.0, 3.0], fila.Valores);
+            Assert.Equal(1, repo.LlamadasCuadro);
+            Assert.Equal(0, repo.LlamadasPrecalculo);
+            Assert.Equal(habilitado ? 1 : 0, repo.LlamadasEstado);
+        }
+
+        [Fact(DisplayName = "Precálculo: una entidad sin valores precalculados se calcula en vivo (nunca un cuadro vacío)")]
+        public async Task PrecalculoSinValoresVaEnVivo()
+        {
+            var repo = RepoPrecalculo("EFI01");
+            repo.Precalculados["EFI01"].Clear();
+            repo.EstadoCalculo = Estado(7, "EFI01");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo());
+
+            var fila = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default)).Single();
+
+            Assert.Equal([1.0, 2.0, 3.0], fila.Valores);
+            Assert.Equal(1, repo.LlamadasPrecalculo);
+            Assert.Equal(1, repo.LlamadasCuadro);
+        }
+
+        [Fact(DisplayName = "Precálculo: sin carga lista se calcula una vez en segundo plano; mientras tanto, en vivo; después se lee")]
+        public async Task PrecalculoSeCalcula()
+        {
+            var repo = RepoPrecalculo("EFI01", "EFI02");
+            repo.EstadoCalculo = Estado(null);
+            repo.EstadoTrasCalcular = Estado(8, "EFI01", "EFI02");
+            repo.BloqueoCalculo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo(calcular: true));
+
+            var antes = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default).WaitAsync(TimeSpan.FromSeconds(5))).Single();
+            Assert.Equal([1.0, 2.0, 3.0], antes.Valores);                   // mientras calcula: en vivo, sin esperar
+            Assert.False(fuente.CalculoEnCurso.IsCompleted);
+
+            repo.BloqueoCalculo.SetResult();
+            await fuente.CalculoEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+            var despues = (await fuente.ObtenerFilasAsync(Consulta("EFI02"), default)).Single();
+
+            Assert.Equal([5.0, 6.0, 7.0], despues.Valores);                 // ya calculado
+            Assert.Equal(1, repo.LlamadasCalcular);
+            Assert.Equal([260], repo.UltimasEntidadesCalculadas);           // las entidades del mapa
+        }
+
+        [Theory(DisplayName = "Precálculo: no se lanza con Calcular=false, con otro cálculo en curso ni tras un error reciente")]
+        [InlineData("apagado")]
+        [InlineData("en curso")]
+        [InlineData("error reciente")]
+        public async Task PrecalculoNoSeLanza(string caso)
+        {
+            var repo = RepoPrecalculo("EFI01");
+            repo.EstadoCalculo = caso switch
+            {
+                "en curso" => Estado(null) with { EnCurso = true },
+                "error reciente" => Estado(null) with
+                {
+                    UltimoEstado = "ERROR", UltimaFirma = "f1", UltimoFin = new DateTime(2026, 10, 1, 11, 0, 0, DateTimeKind.Utc)
+                },
+                _ => Estado(null)
+            };
+            var fuente = Crear(new FuenteFalsa(), repo, new RelojFalso(), ConPrecalculo(calcular: caso != "apagado"));
+
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);
+            await fuente.CalculoEnCurso;
+
+            Assert.Equal(0, repo.LlamadasCalcular);
+        }
+
+        [Fact(DisplayName = "Precálculo: sin los SP de la fase 4 se calcula en vivo, se avisa en /meta y no se abre el circuito")]
+        public async Task PrecalculoNoInstalado()
+        {
+            var repo = RepoPrecalculo("EFI01");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo(calcular: true));
+
+            var fila = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default)).Single();
+            var info = await fuente.ObtenerInfoAsync(default);
+
+            Assert.Equal([1.0, 2.0, 3.0], fila.Valores);
+            Assert.False(fuente.SqlNoDisponible);
+            Assert.Equal(0, repo.LlamadasCalcular);
+            Assert.Contains(info.Advertencias, a => a.StartsWith("Precálculo no disponible", StringComparison.Ordinal));
+        }
+
+        [Fact(DisplayName = "Precálculo: REP01 de todas las entidades sale del precálculo, sin la carga masiva en vivo")]
+        public async Task PrecalculoReportes()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("REP01", tipo: "Reporte") with { FilasBd = 1, FilasJson = 1 }] };
+            repo.Calculados["REP01"] = new CuadroCalculadoBd(
+                [FilaCat(1, "@1", "1.    ACTIVO", "SUMA"), FilaCat(2, "SOLVENCIA", "Solvencia", "JSON")],
+                Series(("1", "2024-01", 100), ("1", "2024-02", 200)));
+            repo.Precalculados["REP01"] = [new SeriePrecalculadaBd(260, "", 1, "2024-01", [500, 600])];
+            repo.EstadoCalculo = Estado(7, "REP01");
+            var reporte = new ReporteEntidad("BP__X", EjeJson,
+                [new CuentaReporte("SOLVENCIA", null, [11, 12, 13]), new CuentaReporte("@1", "ACTIVO", [9, 9, 9])]);
+            var json = new FuenteFalsa { Reportes = new Dictionary<string, ReporteEntidad> { ["BP__X"] = reporte } };
+            var fuente = Crear(json, repo, precalculo: ConPrecalculo());
+
+            var todos = await fuente.ObtenerReportesAsync(default);
+            var uno = todos["BP__X"];
+
+            Assert.Equal(0, repo.LlamadasValoresMasivos);
+            Assert.Equal(600.0, uno.Valor(uno.BuscarCuenta("@1")!, "2024-02"));
+            Assert.Equal(12.0, uno.Valor(uno.BuscarCuenta("SOLVENCIA")!, "2024-01"));
+        }
+
+        [Fact(DisplayName = "Precálculo: al adoptar la carga se precargan los sectores; la primera petición no va a la BD")]
+        public async Task PrecalculoPrecargaSectores()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("SFN01", "SECTOR", "Sistema") with { FilasBd = 1, FilasJson = 0 }] };
+            repo.Calculados["SFN01"] = new CuadroCalculadoBd([FilaCat(1, "@1", "ACTIVO", "SUMA")],
+                Series(("1", "2024-01", 1), ("1", "2024-02", 2), ("1", "2024-03", 3)));
+            repo.Precalculados["SFN01"] = [new SeriePrecalculadaBd(1, "", 1, "2024-01", [5, 6, 7])];
+            repo.EstadoCalculo = Estado(7, "SFN01");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo());
+
+            await fuente.ObtenerInfoAsync(default);                          // arma el contexto y adopta la carga
+            await fuente.PrecargaEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+            var lecturas = repo.LlamadasPrecalculo;
+            var fila = (await fuente.ObtenerFilasAsync(new ConsultaFilas(TipoCuadro.Sistema, "SFN01", Nacional, null, null), default)).Single();
+
+            Assert.Equal(1, lecturas);
+            Assert.Equal([5.0, 6.0, 7.0], fila.Valores);
+            Assert.Equal(lecturas, repo.LlamadasPrecalculo);                // ya estaba en memoria
+            Assert.Equal(0, repo.LlamadasCuadro);
+        }
+
+        [Fact(DisplayName = "Precálculo: si cambia la carga para la misma firma (fórmula editada) se rearma el contexto")]
+        public async Task PrecalculoCambioDeCarga()
+        {
+            var repo = RepoPrecalculo("EFI01");
+            repo.EstadoCalculo = Estado(7, "EFI01");
+            var reloj = new RelojFalso();
+            var fuente = Crear(new FuenteFalsa(), repo, reloj, ConPrecalculo());
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);
+            var v1 = await fuente.ObtenerVersionDatosAsync(default);
+
+            repo.EstadoCalculo = Estado(9, "EFI01");
+            reloj.Avanzar(TimeSpan.FromMinutes(11));
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);      // revisión: ve la carga 9 → contexto obsoleto
+            await fuente.RevisionEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);      // obsoleto: se rearma en segundo plano
+            await fuente.RevisionEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);
+
+            Assert.True(await fuente.ObtenerVersionDatosAsync(default) > v1);
+            Assert.Equal(9, repo.UltimaCargaLeida);
+        }
+
+        [Fact(DisplayName = "Precálculo: al pedir una vista de un cuadro con varias se leen todas de una vez; las demás quedan en memoria")]
+        public async Task PrecalculoVistasDeUnaVez()
+        {
+            var repo = new RepositorioFalso { Cuadros = [CuadroCat("EFI06") with { FilasBd = 2, FilasJson = 0 }] };
+            repo.Calculados["EFI06"] = new CuadroCalculadoBd(
+                [FilaCat(1, "@1", "ACTIVO", "SUMA", idSub: "Saldo"), FilaCat(2, "@1", "ACTIVO", "SUMA", idSub: "Vertical")],
+                Series(("1", "2024-01", 1), ("2", "2024-01", 2)));
+            repo.Precalculados["EFI06"] =
+            [
+                new SeriePrecalculadaBd(260, "Saldo", 1, "2024-01", [5, 6, 7]),
+                new SeriePrecalculadaBd(260, "Vertical", 2, "2024-01", [50, 60, 70])
+            ];
+            repo.EstadoCalculo = Estado(7, "EFI06");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo());
+            ConsultaFilas Vista(string id) => new(TipoCuadro.Entidad, "EFI06", null, "BP__X", id);
+
+            var saldo = (await fuente.ObtenerFilasAsync(Vista("Saldo"), default)).Single();
+            var lecturas = repo.LlamadasPrecalculo;
+            var vertical = (await fuente.ObtenerFilasAsync(Vista("Vertical"), default)).Single();
+
+            Assert.Equal([5.0, 6.0, 7.0], saldo.Valores);
+            Assert.Equal([50.0, 60.0, 70.0], vertical.Valores);
+            Assert.Equal(1, lecturas);
+            Assert.Equal(1, repo.LlamadasPrecalculo);                       // la segunda vista ya estaba en memoria
+            Assert.Equal(0, repo.LlamadasCuadro);
+        }
+
+        [Fact(DisplayName = "Cuadro mixto: el JSON y la BD se leen a la vez; un error del JSON llega igual que antes")]
+        public async Task MixtoErrorDelJson()
+        {
+            var repo = RepoPrecalculo("EFI11");
+            repo.Cuadros[0] = repo.Cuadros[0] with { FilasJson = 1 };
+            repo.EstadoCalculo = Estado(7, "EFI11");
+            var json = new FuenteFalsa { ErrorFilas = new KeyNotFoundException("entidad inexistente (prueba)") };
+            var fuente = Crear(json, repo, precalculo: ConPrecalculo());
+
+            var error = await Assert.ThrowsAsync<KeyNotFoundException>(() => fuente.ObtenerFilasAsync(Consulta("EFI11"), default));
+
+            Assert.Equal("entidad inexistente (prueba)", error.Message);
+            Assert.False(fuente.SqlNoDisponible);
+        }
+
+        [Fact(DisplayName = "Precálculo: el primer cuadro de una entidad trae todos sus cuadros en una lectura; los siguientes no van a la BD")]
+        public async Task PrecalculoEntidadDeUnaVez()
+        {
+            var repo = RepoPrecalculo("EFI01", "EFI02", "REP01");
+            repo.EstadoCalculo = Estado(7, "EFI01", "EFI02", "REP01");
+            var fuente = Crear(new FuenteFalsa(), repo, precalculo: ConPrecalculo());
+
+            var efi01 = (await fuente.ObtenerFilasAsync(Consulta("EFI01"), default)).Single();
+            var efi02 = (await fuente.ObtenerFilasAsync(Consulta("EFI02"), default)).Single();
+
+            Assert.Equal([5.0, 6.0, 7.0], efi01.Valores);
+            Assert.Equal([5.0, 6.0, 7.0], efi02.Valores);
+            Assert.Equal(1, repo.LlamadasPrecalculo);                       // una lectura para los dos cuadros
+            Assert.Equal(["EFI01", "EFI02"], repo.UltimosCuadrosPaquete);   // REP01 sale de la carga masiva de reportes
+            Assert.Equal(7, repo.UltimaCargaLeida);
+            Assert.Equal(0, repo.LlamadasCuadro);
+        }
+
+        [Fact(DisplayName = "Precálculo: un cuadro sin JSON de una entidad con cuadros mixtos manda a cargar su archivo JSON, una vez")]
+        public async Task PrecalculoPrecargaJson()
+        {
+            var repo = RepoPrecalculo("EFI01", "EFI02", "EFI03");
+            repo.Cuadros[2] = repo.Cuadros[2] with { FilasJson = 1 };
+            repo.EstadoCalculo = Estado(7, "EFI01", "EFI02", "EFI03");
+            var json = new FuenteFalsa { Cuadros = [new CuadroFuente { Id = "EFI03", Tipo = TipoCuadro.Entidad }] };
+            var fuente = Crear(json, repo, precalculo: ConPrecalculo());
+
+            await fuente.ObtenerFilasAsync(Consulta("EFI01"), default);
+            await fuente.PrecargaJsonEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+            var trasEfi01 = json.LlamadasFilas;
+            await fuente.ObtenerFilasAsync(Consulta("EFI02"), default);      // misma entidad: no se vuelve a mandar
+            await fuente.PrecargaJsonEnCurso.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, trasEfi01);
+            Assert.Equal(new ConsultaFilas(TipoCuadro.Entidad, "EFI03", null, "BP__X", null), json.UltimaConsulta);
+            Assert.Equal(1, json.LlamadasFilas);
+        }
+
+        [Fact(DisplayName = "Precálculo: series guardadas (null = sin valor, cero como 0, comprimidas) y su eje común")]
+        public void PrecalculoSeries()
+        {
+            Assert.Equal([1.5, double.NaN, -200.0],
+                SeriePrecalculadaBd.LeerSerie("[1.5000000000000000e+000,null,-2.0000000000000000e+002]"));
+            Assert.Empty(SeriePrecalculadaBd.LeerSerie("[]"));
+
+            // Formato de dbo.EmpaquetarSeries: COMPRESS (gzip) del texto, con el cero como "0" (y "-0").
+            const string texto = "[0,1.1881188118811881e+001,null,-0,0.0000000000000000e+000,3.3333333333333329e+001]";
+            using var gzip = new MemoryStream();
+            using (var z = new System.IO.Compression.GZipStream(gzip, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                z.Write(System.Text.Encoding.ASCII.GetBytes(texto));
+            var leida = SeriePrecalculadaBd.LeerSerieComprimida(gzip.ToArray());
+
+            Assert.Equal([0.0, 11.881188118811881, double.NaN, 0.0, 0.0, 33.333333333333329], leida);
+            Assert.Equal(SeriePrecalculadaBd.LeerSerie(texto), leida);
+            Assert.True(double.IsNegative(leida[3]));                       // el signo del cero se conserva
+            Assert.False(double.IsNegative(leida[0]));
+
+            // Una serie que se comprime mucho (muchos ceros) supera el búfer inicial.
+            var ceros = "[" + string.Join(',', Enumerable.Repeat("0", 5000)) + "]";
+            using var gzip2 = new MemoryStream();
+            using (var z = new System.IO.Compression.GZipStream(gzip2, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                z.Write(System.Text.Encoding.ASCII.GetBytes(ceros));
+            Assert.Equal(Enumerable.Repeat(0.0, 5000), SeriePrecalculadaBd.LeerSerieComprimida(gzip2.ToArray()));
+
+            var s = SeriesBd.DesdePrecalculo([new SeriePrecalculadaBd(1, "", 10, "2024-02", [1, 2]), new SeriePrecalculadaBd(1, "", 11, "2024-01", [7])]);
+
+            Assert.Equal(["2024-01", "2024-02", "2024-03"], s.Periodos);
+            Assert.True(s.TryObtener("10", out var a));
+            Assert.Equal([double.NaN, 1.0, 2.0], a);
+            Assert.True(s.TryObtener("11", out var b));
+            Assert.Equal([7.0, double.NaN, double.NaN], b);
+        }
+
+        [Fact(DisplayName = "Precálculo: los sectores de db/fase4 son los de FiltrosSistema (texto, tipos y segmentos)")]
+        public void PrecalculoSectoresIgualesAlBackend()
+        {
+            var dir = new DirectoryInfo(Path.GetDirectoryName(RutaDeEsteArchivo())!);
+            while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "db", "fase4", "01_precalculo_tablas.sql")))
+                dir = dir.Parent;
+            Assert.NotNull(dir);
+            var sql = File.ReadAllText(Path.Combine(dir!.FullName, "db", "fase4", "01_precalculo_tablas.sql"));
+
+            var sectores = System.Text.RegularExpressions.Regex.Matches(sql, @"\(\s*\d+,\s*N'([^']+)',\s*'([^']+)',\s*(?:NULL|'([^']*)')\s*\)")
+                .ToDictionary(m => m.Groups[1].Value, m => (Tipos: m.Groups[2].Value, Segmentos: m.Groups[3].Success ? m.Groups[3].Value : null));
+
+            Assert.Equal(FiltrosSistema.Sectores.Order(), sectores.Keys.Order());
+            foreach (var filtro in FiltrosSistema.Sectores)
+            {
+                Assert.True(FiltrosSistema.TryObtener(filtro, out var regla));
+                Assert.Equal(string.Join(',', regla.TiposEntidad), sectores[filtro].Tipos);
+                Assert.Equal(regla.Segmentos is null ? null : string.Join(',', regla.Segmentos), sectores[filtro].Segmentos);
+            }
+        }
+
+        private static string RutaDeEsteArchivo([System.Runtime.CompilerServices.CallerFilePath] string ruta = "") => ruta;
+
+        // ---------------------------------------------------------------------------------
         // Dobles
         // ---------------------------------------------------------------------------------
 
-        private static FuenteDatosHibrida Crear(FuenteFalsa json, RepositorioFalso repo, TimeProvider? reloj = null) => new(
+        private static FuenteDatosHibrida Crear(FuenteFalsa json, RepositorioFalso repo, TimeProvider? reloj = null, PrecalculoSettings? precalculo = null) => new(
             json,
             repo,
             new MapaEntidades([new EntradaMapaEntidad("BP__X", 260, "R260", "BP. X")]),
-            new DatosSettings { Sql = new SqlSettings { Habilitado = true } },
+            new DatosSettings { Sql = new SqlSettings { Habilitado = true, Precalculo = precalculo ?? new PrecalculoSettings() } },
             NullLogger<FuenteDatosHibrida>.Instance,
             reloj ?? new RelojFalso());
 
@@ -624,10 +1088,17 @@ namespace BackendDF.Tests
             public string[]? UltimosTipos { get; private set; }
             public int[]? UltimosSegmentos { get; private set; }
 
-            public Task<VentanaBd> ObtenerVentanaAsync(CancellationToken ct)
+            /// <summary>Si se asigna, la consulta de la ventana espera a que se complete (BD lenta).</summary>
+            public TaskCompletionSource? Bloqueo { get; set; }
+            public TaskCompletionSource EntradaVentana { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public async Task<VentanaBd> ObtenerVentanaAsync(CancellationToken ct)
             {
                 LlamadasVentana++;
-                return Falla ? throw new InvalidOperationException("sin conexión (prueba)") : Task.FromResult(Ventana);
+                EntradaVentana.TrySetResult();
+                if (Bloqueo is not null)
+                    await Bloqueo.Task;
+                return Falla ? throw new InvalidOperationException("sin conexión (prueba)") : Ventana;
             }
 
             public Task<IReadOnlyList<IfiBd>> ListarIfiAsync(CancellationToken ct) =>
@@ -672,8 +1143,15 @@ namespace BackendDF.Tests
                     ? throw new DbFalsa("No se encontró el procedimiento almacenado 'api.ListarCuadros'.")
                     : Task.FromResult<IReadOnlyList<CuadroBd>>(Cuadros);
 
-            public Task<PlantillaBd> ObtenerPlantillaAsync(string cuadro, string? variante, string? idSub, CancellationToken ct) =>
-                Task.FromResult(new PlantillaBd(Calculados[cuadro].Filas));
+            public int LlamadasPlantilla { get; private set; }
+            public string? UltimaVariante { get; private set; }
+
+            public Task<PlantillaBd> ObtenerPlantillaAsync(string cuadro, string? variante, string? idSub, CancellationToken ct)
+            {
+                LlamadasPlantilla++;
+                UltimaVariante = variante;
+                return Task.FromResult(new PlantillaBd(Calculados[cuadro].Filas.Where(f => idSub is null || f.IdSub == idSub).ToList()));
+            }
 
             public Task<CuadroCalculadoBd> ObtenerCuadroEntidadAsync(string cuadro, int ifiId, string? idSub, CancellationToken ct) =>
                 Cuadro(cuadro, idSub);
@@ -697,6 +1175,68 @@ namespace BackendDF.Tests
                 UltimoIdSub = idSub;
                 return FallaCuadros ? throw new InvalidOperationException("sin conexión (prueba)") : Task.FromResult(Calculados[cuadro]);
             }
+
+            // ---- Precálculo (fase 4). EstadoCalculo null = los SP no están instalados. ----
+
+            public EstadoCalculoBd? EstadoCalculo { get; set; }
+            public EstadoCalculoBd? EstadoTrasCalcular { get; set; }
+            public TaskCompletionSource? BloqueoCalculo { get; set; }
+            public Dictionary<string, List<SeriePrecalculadaBd>> Precalculados { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public int LlamadasEstado { get; private set; }
+            public int LlamadasCalcular { get; private set; }
+            public int LlamadasPrecalculo { get; private set; }
+            public int? UltimaCargaLeida { get; private set; }
+            public int[]? UltimasEntidadesCalculadas { get; private set; }
+
+            public Task<EstadoCalculoBd> ObtenerEstadoCalculoAsync(string firmaB11, CancellationToken ct)
+            {
+                LlamadasEstado++;
+                return EstadoCalculo is null
+                    ? throw new DbFalsa("No se encontró el procedimiento almacenado 'api.ObtenerEstadoCalculo'.")
+                    : Task.FromResult(EstadoCalculo);
+            }
+
+            public async Task<ResultadoCalculoBd> CalcularCuadrosAsync(IEnumerable<int> ifiIds, int lote, CancellationToken ct)
+            {
+                LlamadasCalcular++;
+                UltimasEntidadesCalculadas = ifiIds.ToArray();
+                if (BloqueoCalculo is not null)
+                    await BloqueoCalculo.Task;
+                if (EstadoTrasCalcular is not null)
+                    EstadoCalculo = EstadoTrasCalcular;
+                return new ResultadoCalculoBd(EstadoCalculo?.CargaLista, "LISTA", null);
+            }
+
+            public Task<IReadOnlyList<SeriePrecalculadaBd>> ObtenerValoresPrecalculadosAsync(int cargaId, string cuadro, IEnumerable<int>? unidades,
+                string? idSub, CancellationToken ct)
+            {
+                LlamadasPrecalculo++;
+                UltimaCargaLeida = cargaId;
+                var u = unidades?.ToHashSet();
+                return Task.FromResult<IReadOnlyList<SeriePrecalculadaBd>>(Precalculados.GetValueOrDefault(cuadro, [])
+                    .Where(s => (u is null || u.Contains(s.Unidad)) && (idSub is null || s.IdSub == idSub)).ToList());
+            }
+
+            /// <summary>Lecturas de toda una entidad (también cuentan en <see cref="LlamadasPrecalculo"/>).</summary>
+            public int LlamadasPaquete { get; private set; }
+            public IReadOnlyList<string>? UltimosCuadrosPaquete { get; private set; }
+
+            public Task<IReadOnlyDictionary<string, IReadOnlyList<SerieGuardadaBd>>> ObtenerSeriesGuardadasAsync(int cargaId,
+                IReadOnlyList<string> cuadros, int unidad, CancellationToken ct)
+            {
+                LlamadasPrecalculo++;
+                LlamadasPaquete++;
+                UltimaCargaLeida = cargaId;
+                UltimosCuadrosPaquete = cuadros;
+                // Como llegan de la BD en su primera versión (texto); la forma comprimida la cubre PrecalculoSeries.
+                static byte[] Texto(double[] v) => System.Text.Encoding.UTF8.GetBytes(
+                    "[" + string.Join(',', v.Select(x => double.IsNaN(x) ? "null" : x.ToString("R", System.Globalization.CultureInfo.InvariantCulture))) + "]");
+                IReadOnlyDictionary<string, IReadOnlyList<SerieGuardadaBd>> salida = cuadros.ToDictionary(c => c,
+                    c => (IReadOnlyList<SerieGuardadaBd>)Precalculados.GetValueOrDefault(c, []).Where(s => s.Unidad == unidad)
+                        .Select(s => new SerieGuardadaBd(s.Unidad, s.IdSub, s.FilaId, s.Desde, Texto(s.Valores), false)).ToList(),
+                    StringComparer.OrdinalIgnoreCase);
+                return Task.FromResult(salida);
+            }
         }
 
         private sealed class DbFalsa : System.Data.Common.DbException
@@ -716,7 +1256,21 @@ namespace BackendDF.Tests
             public Task<IReadOnlyList<EntidadCatalogo>> ObtenerEntidadesAsync(CancellationToken ct) =>
                 Task.FromResult<IReadOnlyList<EntidadCatalogo>>([new EntidadCatalogo { Id = "BP__X", Nombre = "BP. X" }]);
             public Task<IReadOnlyList<CuadroFuente>> ObtenerCuadrosAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<CuadroFuente>>(Cuadros);
-            public Task<IReadOnlyList<FilaDatos>> ObtenerFilasAsync(ConsultaFilas consulta, CancellationToken ct) => Task.FromResult<IReadOnlyList<FilaDatos>>(Filas);
+            public int LlamadasFilas { get; private set; }
+
+            /// <summary>Si se asigna, la lectura de filas falla con este error (entidad inexistente, etc.).</summary>
+            public Exception? ErrorFilas { get; set; }
+
+            public ConsultaFilas? UltimaConsulta { get; private set; }
+
+            public Task<IReadOnlyList<FilaDatos>> ObtenerFilasAsync(ConsultaFilas consulta, CancellationToken ct)
+            {
+                LlamadasFilas++;
+                UltimaConsulta = consulta;
+                return ErrorFilas is not null
+                    ? Task.FromException<IReadOnlyList<FilaDatos>>(ErrorFilas)
+                    : Task.FromResult<IReadOnlyList<FilaDatos>>(Filas);
+            }
             public Task<IReadOnlyList<FilaDatos>> ObtenerFilasSistemaAsync(string filtro, CancellationToken ct) => Task.FromResult<IReadOnlyList<FilaDatos>>(Filas);
             public Task<IReadOnlyList<string>> ObtenerNotasAsync(string cuadro, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
             public Task<ReporteEntidad?> ObtenerReporteAsync(string entidadId, CancellationToken ct) => Task.FromResult(Reportes.GetValueOrDefault(entidadId));

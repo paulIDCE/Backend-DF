@@ -185,6 +185,108 @@ namespace BackendDF.Data.Repositorios
             return porEntidad.ToDictionary(e => e.Key, e => SeriesBd.Construir(e.Value));
         }
 
+        // ---- Precálculo (Fase 4) ----
+
+        public async Task<EstadoCalculoBd> ObtenerEstadoCalculoAsync(string firmaB11, CancellationToken ct)
+        {
+            EstadoCalculoBd? estado = null;
+            var vigentes = new List<string>();
+            var sectores = new Dictionary<string, int>(StringComparer.Ordinal);
+            await EjecutarVariosAsync("api.ObtenerEstadoCalculo", p => p.Add("@FirmaB11", SqlDbType.VarChar, 100).Value = firmaB11, ct,
+                r => estado = new EstadoCalculoBd(
+                    EnteroNulo(r, "CargaLista"), FechaNula(r, "FinLista"), EnteroNulo(r, "UltimaCarga"), Texto(r, "UltimaFirma"),
+                    Texto(r, "UltimoEstado"), FechaNula(r, "UltimoInicio"), FechaNula(r, "UltimoFin"), Texto(r, "UltimoMensaje"),
+                    r.GetBoolean(r.GetOrdinal("EnCurso")), vigentes, sectores),
+                r => vigentes.Add(r.GetString(0)),
+                r => sectores[r.GetString(1)] = r.GetByte(0));
+            return estado ?? throw new InvalidOperationException("api.ObtenerEstadoCalculo no devolvió el estado.");
+        }
+
+        public async Task<ResultadoCalculoBd> CalcularCuadrosAsync(IEnumerable<int> ifiIds, int lote, CancellationToken ct)
+        {
+            ResultadoCalculoBd? resultado = null;
+            await EjecutarConTimeoutAsync("api.CalcularCuadros", p =>
+            {
+                AgregarLista(p, "@IFIIDs", ifiIds.Distinct().Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                p.Add("@Lote", SqlDbType.Int).Value = lote;
+            }, 0, ct,
+                [r => resultado = new ResultadoCalculoBd(EnteroNulo(r, "CargaID"), r.GetString(r.GetOrdinal("Estado")), Texto(r, "Mensaje"))]);
+            return resultado ?? throw new InvalidOperationException("api.CalcularCuadros no devolvió resultado.");
+        }
+
+        public async Task<IReadOnlyList<SeriePrecalculadaBd>> ObtenerValoresPrecalculadosAsync(int cargaId, string cuadro,
+            IEnumerable<int>? unidades, string? idSub, CancellationToken ct)
+        {
+            var series = new List<SeriePrecalculadaBd>();
+            await EjecutarAsync("api.ObtenerValoresPrecalculados", p =>
+            {
+                p.Add("@CargaID", SqlDbType.Int).Value = cargaId;
+                p.Add("@CuadroID", SqlDbType.VarChar, 16).Value = cuadro;
+                AgregarLista(p, "@Unidades", unidades?.Select(u => u.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                p.Add("@IdSub", SqlDbType.NVarChar, 80).Value = (object?)idSub ?? DBNull.Value;
+            }, r => series.Add(new SeriePrecalculadaBd(r.GetInt32(0), r.GetString(1), r.GetInt32(2), r.GetString(3).Trim(),
+                // Comprimida (db/fase4 desde el 2026-11-16) o en texto (primera versión, antes de volver a ejecutar 01).
+                r.GetFieldType(4) == typeof(byte[])
+                    ? SeriePrecalculadaBd.LeerSerieComprimida(r.GetFieldValue<byte[]>(4))
+                    : SeriePrecalculadaBd.LeerSerie(r.GetString(4)))), ct);
+            return series;
+        }
+
+        public async Task<IReadOnlyDictionary<string, IReadOnlyList<SerieGuardadaBd>>> ObtenerSeriesGuardadasAsync(int cargaId,
+            IReadOnlyList<string> cuadros, int unidad, CancellationToken ct)
+        {
+            var salida = new Dictionary<string, IReadOnlyList<SerieGuardadaBd>>(StringComparer.OrdinalIgnoreCase);
+            if (cuadros.Count == 0)
+                return salida;
+
+            // Un EXEC del procedimiento de siempre por cuadro, en un mismo lote: un solo viaje a la BD y ningún
+            // cambio en ella. Los identificadores van como parámetros, nunca en el texto.
+            var texto = new System.Text.StringBuilder();
+            for (var i = 0; i < cuadros.Count; i++)
+                texto.Append("EXEC api.ObtenerValoresPrecalculados @CargaID = @CargaID, @CuadroID = @C")
+                    .Append(i.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(", @Unidades = @Unidades;\n");
+
+            await using var conexion = new SqlConnection(_cadena);
+            await conexion.OpenAsync(ct);
+            await using var comando = new SqlCommand(texto.ToString(), conexion) { CommandTimeout = _timeoutSegundos };
+            comando.Parameters.Add("@CargaID", SqlDbType.Int).Value = cargaId;
+            comando.Parameters.Add("@Unidades", SqlDbType.VarChar, -1).Value = unidad.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            for (var i = 0; i < cuadros.Count; i++)
+                comando.Parameters.Add($"@C{i.ToString(System.Globalization.CultureInfo.InvariantCulture)}", SqlDbType.VarChar, 16).Value = cuadros[i];
+
+            await using var lector = await comando.ExecuteReaderAsync(ct);
+            var leidos = 0;
+            do
+            {
+                if (leidos == cuadros.Count)
+                    break;
+                // Comprimida (db/fase4 desde el 2026-11-16) o en texto (primera versión, antes de volver a ejecutar 01).
+                var comprimida = lector.GetFieldType(4) == typeof(byte[]);
+                var series = new List<SerieGuardadaBd>();
+                while (await lector.ReadAsync(ct))
+                    series.Add(new SerieGuardadaBd(lector.GetInt32(0), lector.GetString(1), lector.GetInt32(2), lector.GetString(3).Trim(),
+                        comprimida ? lector.GetFieldValue<byte[]>(4) : System.Text.Encoding.UTF8.GetBytes(lector.GetString(4)), comprimida));
+                salida[cuadros[leidos++]] = series;
+            }
+            while (await lector.NextResultAsync(ct));
+
+            if (leidos != cuadros.Count)
+                throw new InvalidOperationException($"api.ObtenerValoresPrecalculados devolvió {leidos} resultsets para {cuadros.Count} cuadros.");
+            return salida;
+        }
+
+        private static int? EnteroNulo(SqlDataReader r, string columna)
+        {
+            var i = r.GetOrdinal(columna);
+            return r.IsDBNull(i) ? null : Convert.ToInt32(r.GetValue(i), System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static DateTime? FechaNula(SqlDataReader r, string columna)
+        {
+            var i = r.GetOrdinal(columna);
+            return r.IsDBNull(i) ? null : DateTime.SpecifyKind(r.GetDateTime(i), DateTimeKind.Utc);
+        }
+
         private static FilaCatalogoBd LeerFilaCatalogo(SqlDataReader r) => new(
             r.GetInt32(r.GetOrdinal("CuadroFilaID")),
             r.GetString(r.GetOrdinal("Variante")),
@@ -199,7 +301,9 @@ namespace BackendDF.Data.Repositorios
             Texto(r, "Unidad"),
             r.GetString(r.GetOrdinal("Calculo")),
             Operacion(r, "OperacionN"),
-            Operacion(r, "OperacionD"));
+            Operacion(r, "OperacionD"),
+            // Operación por término (db/fase3/03 desde el 2026-11-18); null si no hay o la BD aún no la tiene.
+            Opcional(r, "OperacionTermino") is { } ot && !r.IsDBNull(ot) ? r.GetString(ot) : null);
 
         /// <summary>Columna de operación en el tiempo; "NIVEL" si la BD aún no la tiene (antes de db/fase3/03).</summary>
         private static string Operacion(SqlDataReader r, string columna) =>
@@ -231,17 +335,22 @@ namespace BackendDF.Data.Repositorios
             r.IsDBNull(columna) ? double.NaN : r.GetDouble(columna);
 
         private Task EjecutarAsync(string procedimiento, Action<SqlParameterCollection>? parametros, Action<SqlDataReader> leerFila, CancellationToken ct) =>
-            EjecutarVariosAsync(procedimiento, parametros, ct, leerFila);
+            EjecutarConTimeoutAsync(procedimiento, parametros, _timeoutSegundos, ct, [leerFila]);
 
         /// <summary>Ejecuta el procedimiento y lee cada resultset con su lector, en orden.</summary>
-        private async Task EjecutarVariosAsync(string procedimiento, Action<SqlParameterCollection>? parametros, CancellationToken ct, params Action<SqlDataReader>[] lectores)
+        private Task EjecutarVariosAsync(string procedimiento, Action<SqlParameterCollection>? parametros, CancellationToken ct, params Action<SqlDataReader>[] lectores) =>
+            EjecutarConTimeoutAsync(procedimiento, parametros, _timeoutSegundos, ct, lectores);
+
+        /// <summary>Igual que <see cref="EjecutarVariosAsync"/> con un límite de tiempo propio (0 = sin límite).</summary>
+        private async Task EjecutarConTimeoutAsync(string procedimiento, Action<SqlParameterCollection>? parametros, int timeoutSegundos,
+            CancellationToken ct, Action<SqlDataReader>[] lectores)
         {
             await using var conexion = new SqlConnection(_cadena);
             await conexion.OpenAsync(ct);
             await using var comando = new SqlCommand(procedimiento, conexion)
             {
                 CommandType = CommandType.StoredProcedure,
-                CommandTimeout = _timeoutSegundos
+                CommandTimeout = timeoutSegundos
             };
             parametros?.Invoke(comando.Parameters);
 

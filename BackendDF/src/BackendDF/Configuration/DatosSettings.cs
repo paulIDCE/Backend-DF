@@ -9,6 +9,14 @@ namespace BackendDF.Configuration
         /// <summary>Máximo de archivos por entidad (entidades/ y balances/) retenidos en memoria (LRU).</summary>
         public int MaxEntidadesEnCache { get; set; } = 40;
 
+        /// <summary>
+        /// Cuadros calculados en la BD retenidos en memoria (LRU), uno por cuadro, entidad o sector y vista.
+        /// Una entidad usa ≈ 17 (los cuadros del catálogo y las 3 vistas de EFI06) y los 10 sectores ≈ 150,
+        /// así que 1 500 cubren las mismas 40 entidades que la caché JSON más todos los sectores. Con un valor
+        /// menor, recorrer muchas entidades vacía la caché y cada vuelta vuelve a calcular.
+        /// </summary>
+        public int MaxCuadrosEnCache { get; set; } = 1500;
+
         /// <summary>Fuente SQL (idce_bco_coop) para la implementación híbrida. Ver <c>docs/informe-sav-a-sql.md</c> §8.</summary>
         public SqlSettings Sql { get; set; } = new();
     }
@@ -49,5 +57,35 @@ namespace BackendDF.Configuration
 
         /// <summary>Grupos de cuenta que no existen en la BD (convención C2): sus filas se ocultan.</summary>
         public string[] GruposOmitidos { get; set; } = [];
+
+        /// <summary>Lectura de los cuadros precalculados (<c>db/fase4</c>). Ver <see cref="PrecalculoSettings"/>.</summary>
+        public PrecalculoSettings Precalculo { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Sección "Datos:Sql:Precalculo" (<c>db/fase4</c>): "calcular al cargar, leer al servir". Después de
+    /// cada carga de datos los cuadros del catálogo se calculan una vez y se guardan en
+    /// <c>dbo.CuadroValor</c>; las peticiones solo leen. Mientras no hay precálculo vigente se calcula en
+    /// vivo, como antes.
+    /// </summary>
+    public class PrecalculoSettings
+    {
+        /// <summary>false: siempre se calcula en vivo (comportamiento anterior a la fase 4).</summary>
+        public bool Habilitado { get; set; }
+
+        /// <summary>
+        /// true: la API lanza <c>api.CalcularCuadros</c> al ver una carga nueva (o una fórmula cambiada) sin
+        /// precálculo. false: solo lee lo que se calculó a mano.
+        /// </summary>
+        public bool Calcular { get; set; } = true;
+
+        /// <summary>Entidades por llamada al SP de valores durante el cálculo.</summary>
+        public int LoteEntidades { get; set; } = 40;
+
+        /// <summary>Tras un cálculo fallido para una firma, no se reintenta antes de este plazo.</summary>
+        public int HorasEsperaTrasError { get; set; } = 6;
+
+        /// <summary>Mínimo entre dos disparos del cálculo desde esta instancia (evita repetirlo si algo queda sin calcular).</summary>
+        public int MinutosEntreCalculos { get; set; } = 60;
     }
 }
