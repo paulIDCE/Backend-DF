@@ -22,10 +22,24 @@
    empieza en 2024‑01) no tiene valor y no se devuelve; el backend marca esas filas con
    "sinHistoriaHasta" para que el frontend lo distinga de un error.
 
+   Operación por término (dbo.CuadroFilaTermino.Operacion, solo términos de cuenta): se aplica a
+   la cuenta de ese término, antes del factor y de la suma del rol. Hace falta cuando la
+   operación no es lineal y va cuenta por cuenta: las fuentes y usos de EFI04/SFN04 suman el
+   alza (o la baja) de cada cuenta, que no es el alza de la suma.
+
+     NULL              el saldo, como siempre
+     VARIACION_1       saldo_t − saldo_{t−1}
+     ALZA_1            max(saldo_t − saldo_{t−1}, 0)
+     BAJA_1            max(saldo_{t−1} − saldo_t, 0)
+
+   Si a un término con operación le falta el mes anterior, la fila no tiene valor ese mes.
+
    Cambia:
      dbo.CuadroFila                 + OperacionN, OperacionD (con CHECK)
-     api.fnFilasCuadro              + OperacionN, OperacionD al final
-     api.ObtenerPlantilla           + OperacionN, OperacionD al final (el backend lee por nombre)
+     dbo.CuadroFilaTermino          + Operacion (con CHECK)
+     api.fnFilasCuadro              + OperacionN, OperacionD, OperacionTermino al final
+     api.ObtenerPlantilla           + OperacionN, OperacionD, OperacionTermino al final (el backend lee por nombre;
+                                    OperacionTermino = la de los términos de la fila, para "sinHistoriaHasta")
      api.ObtenerValoresCuadroEntidades / api.ObtenerValoresCuadroSector
                                     misma firma y mismas columnas; ahora aplican las operaciones
      dbo.AplicarOperacionesTiempo   (nuevo, interno) aplica las operaciones sobre #base del llamador
@@ -51,6 +65,18 @@ IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_CuadroFila_
                                                'PROMEDIO_DIC', 'PROMEDIO_DIC_ROA', 'BASE_ROE_DIC'))
      AND (OperacionD IS NULL OR OperacionD IN ('NIVEL', 'ANUALIZADO', 'VARIACION_1', 'VARIACION_12', 'RETARDO_1', 'RETARDO_12',
                                                'PROMEDIO_DIC', 'PROMEDIO_DIC_ROA', 'BASE_ROE_DIC')));
+GO
+
+IF COL_LENGTH('dbo.CuadroFilaTermino', 'Operacion') IS NULL
+BEGIN
+    ALTER TABLE dbo.CuadroFilaTermino ADD Operacion varchar(16) NULL;
+    PRINT N'Agregada dbo.CuadroFilaTermino.Operacion';
+END
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_CuadroFilaTermino_Operacion')
+    ALTER TABLE dbo.CuadroFilaTermino ADD CONSTRAINT CK_CuadroFilaTermino_Operacion CHECK
+    (Operacion IS NULL OR (Fuente = 'CUENTA' AND Operacion IN ('VARIACION_1', 'ALZA_1', 'BAJA_1')));
 GO
 
 /* ---------- 2. Plantilla: expone las operaciones ---------- */
@@ -80,12 +106,17 @@ RETURN
         f.Calculo,
         f.Escala,
         ISNULL(f.OperacionN, 'NIVEL')    AS OperacionN,
-        ISNULL(f.OperacionD, 'NIVEL')    AS OperacionD
+        ISNULL(f.OperacionD, 'NIVEL')    AS OperacionD,
+        o.OperacionTermino
     FROM dbo.CuadroFila AS f
     INNER JOIN dbo.Cuadro AS c ON c.CuadroID = f.CuadroID
     OUTER APPLY (SELECT NULLIF(LTRIM(RTRIM(cu.Nombre)), '') AS Nombre
                  FROM dbo.Cuenta AS cu
                  WHERE cu.CuentaID = f.CuentaID) AS n
+    -- Operación de los términos (todas piden el mes anterior); NULL = ninguna.
+    OUTER APPLY (SELECT MAX(t.Operacion) AS OperacionTermino
+                 FROM dbo.CuadroFilaTermino AS t
+                 WHERE t.CuadroFilaID = f.CuadroFilaID) AS o
     WHERE f.CuadroID = @CuadroID
       AND f.Variante = @Variante;
 GO
@@ -104,7 +135,7 @@ BEGIN
     DECLARE @v varchar(20) = api.fnResolverVariante(@CuadroID, @Variante);
 
     SELECT CuadroFilaID, Variante, IdSub, Orden, Codigo, CodigoBase, Grupo, Variable, Nivel, SegmentoCredito, Unidad, Calculo,
-           OperacionN, OperacionD
+           OperacionN, OperacionD, OperacionTermino
     FROM api.fnFilasCuadro(@CuadroID, @v)
     WHERE @IdSub IS NULL OR IdSub = @IdSub
     ORDER BY Orden;
@@ -222,20 +253,37 @@ BEGIN
       AND f.Calculo IN ('SUMA', 'RATIO')
       AND (@IdSub IS NULL OR f.IdSub = @IdSub);
 
-    -- Valores de origen de cada término (sin NULL).
+    -- Valores de origen de cada término. NULL solo en un término con operación al que le falta el mes
+    -- anterior: entonces la fila no se calcula ese mes (HAVING más abajo).
     CREATE TABLE #valores
     (
         IFIID        int     NOT NULL,
         CuadroFilaID int     NOT NULL,
         Rol          char(1) NOT NULL,
         FechaID      int     NOT NULL,
-        Valor        float   NOT NULL
+        Valor        float   NULL
     );
     INSERT INTO #valores (IFIID, CuadroFilaID, Rol, FechaID, Valor)
     SELECT f.IFIID, f.CuadroFilaID, t.Rol, b.FechaID, CAST(b.Saldo AS float) * t.Factor
     FROM #filas AS f
-    INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = f.CuadroFilaID AND t.Fuente = 'CUENTA'
+    INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = f.CuadroFilaID AND t.Fuente = 'CUENTA' AND t.Operacion IS NULL
     INNER JOIN dbo.B11 AS b ON b.IFIID = f.IFIID AND b.CuentaID = t.CuentaID
+    WHERE b.Saldo IS NOT NULL;
+
+    -- Términos con operación propia: se aplica a la cuenta antes del factor y de la suma del rol.
+    INSERT INTO #valores (IFIID, CuadroFilaID, Rol, FechaID, Valor)
+    SELECT f.IFIID, f.CuadroFilaID, t.Rol, b.FechaID,
+           t.Factor * CASE WHEN x.Delta IS NULL THEN NULL
+                           WHEN t.Operacion = 'VARIACION_1' THEN x.Delta
+                           WHEN t.Operacion = 'ALZA_1' THEN CASE WHEN x.Delta > 0 THEN x.Delta ELSE 0 END
+                           WHEN t.Operacion = 'BAJA_1' THEN CASE WHEN x.Delta < 0 THEN -x.Delta ELSE 0 END
+                      END
+    FROM #filas AS f
+    INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = f.CuadroFilaID AND t.Fuente = 'CUENTA' AND t.Operacion IS NOT NULL
+    INNER JOIN dbo.B11 AS b ON b.IFIID = f.IFIID AND b.CuentaID = t.CuentaID
+    LEFT JOIN dbo.B11 AS p ON p.FechaID = DATEDIFF(day, '19500101', EOMONTH(DATEADD(day, b.FechaID, CAST('19500101' AS date)), -1))
+                          AND p.IFIID = b.IFIID AND p.CuentaID = b.CuentaID
+    CROSS APPLY (SELECT CAST(b.Saldo AS float) - CAST(p.Saldo AS float) AS Delta) AS x
     WHERE b.Saldo IS NOT NULL;
 
     INSERT INTO #valores (IFIID, CuadroFilaID, Rol, FechaID, Valor)
@@ -264,7 +312,8 @@ BEGIN
     FROM #valores AS v
     INNER JOIN #filas AS f ON f.IFIID = v.IFIID AND f.CuadroFilaID = v.CuadroFilaID
     CROSS APPLY (SELECT CASE v.Rol WHEN 'N' THEN f.OpN ELSE f.OpD END AS Op) AS o
-    GROUP BY v.IFIID, v.CuadroFilaID, v.Rol, v.FechaID, o.Op;
+    GROUP BY v.IFIID, v.CuadroFilaID, v.Rol, v.FechaID, o.Op
+    HAVING COUNT(*) = COUNT(v.Valor);      -- un término sin su mes anterior: la fila no se calcula ese mes
 
     IF EXISTS (SELECT 1 FROM #filas WHERE OpN <> 'NIVEL' OR OpD <> 'NIVEL')
         EXEC dbo.AplicarOperacionesTiempo;
@@ -345,17 +394,68 @@ BEGIN
         V            float       NULL,
         PRIMARY KEY (IFIID, CuadroFilaID, Rol, FechaID)
     );
-    INSERT INTO #base (IFIID, CuadroFilaID, Rol, FechaID, Op, S, V)
-    SELECT 0, fi.CuadroFilaID, t.Rol, a.FechaID, o.Op, SUM(CAST(a.Saldo AS float) * t.Factor),
-           CASE WHEN o.Op = 'NIVEL' THEN SUM(CAST(a.Saldo AS float) * t.Factor) END
-    FROM #filas AS fi
-    INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = fi.CuadroFilaID AND t.Fuente = 'CUENTA'
-    INNER JOIN api.vSaldoAgregado AS a WITH (NOEXPAND) ON a.CuentaID = t.CuentaID
-    INNER JOIN @t AS tt ON tt.TipoEntidad = a.TipoEntidad
-    CROSS APPLY (SELECT CASE t.Rol WHEN 'N' THEN fi.OpN ELSE fi.OpD END AS Op) AS o
-    WHERE @todosSegmentos = 1 OR a.Segmento IN (SELECT Segmento FROM @s)
-    GROUP BY fi.CuadroFilaID, t.Rol, a.FechaID, o.Op
-    OPTION (RECOMPILE);
+    IF NOT EXISTS (SELECT 1 FROM #filas AS fi INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = fi.CuadroFilaID
+                   WHERE t.Operacion IS NOT NULL)
+        INSERT INTO #base (IFIID, CuadroFilaID, Rol, FechaID, Op, S, V)
+        SELECT 0, fi.CuadroFilaID, t.Rol, a.FechaID, o.Op, SUM(CAST(a.Saldo AS float) * t.Factor),
+               CASE WHEN o.Op = 'NIVEL' THEN SUM(CAST(a.Saldo AS float) * t.Factor) END
+        FROM #filas AS fi
+        INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = fi.CuadroFilaID AND t.Fuente = 'CUENTA'
+        INNER JOIN api.vSaldoAgregado AS a WITH (NOEXPAND) ON a.CuentaID = t.CuentaID
+        INNER JOIN @t AS tt ON tt.TipoEntidad = a.TipoEntidad
+        CROSS APPLY (SELECT CASE t.Rol WHEN 'N' THEN fi.OpN ELSE fi.OpD END AS Op) AS o
+        WHERE @todosSegmentos = 1 OR a.Segmento IN (SELECT Segmento FROM @s)
+        GROUP BY fi.CuadroFilaID, t.Rol, a.FechaID, o.Op
+        OPTION (RECOMPILE);
+    ELSE
+    BEGIN
+        -- Hay términos con operación propia: se aplica al saldo agregado del sector en esa cuenta (el alza de
+        -- la cuenta del sector), antes del factor y de la suma del rol. Un término sin su mes anterior deja la
+        -- fila sin valor ese mes.
+        CREATE TABLE #term (CuadroFilaTerminoID int NOT NULL, FechaID int NOT NULL, Saldo float NOT NULL,
+                            PRIMARY KEY (CuadroFilaTerminoID, FechaID));
+        INSERT INTO #term (CuadroFilaTerminoID, FechaID, Saldo)
+        SELECT t.CuadroFilaTerminoID, a.FechaID, SUM(CAST(a.Saldo AS float))
+        FROM #filas AS fi
+        INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = fi.CuadroFilaID AND t.Fuente = 'CUENTA' AND t.Operacion IS NOT NULL
+        INNER JOIN api.vSaldoAgregado AS a WITH (NOEXPAND) ON a.CuentaID = t.CuentaID
+        INNER JOIN @t AS tt ON tt.TipoEntidad = a.TipoEntidad
+        WHERE @todosSegmentos = 1 OR a.Segmento IN (SELECT Segmento FROM @s)
+        GROUP BY t.CuadroFilaTerminoID, a.FechaID
+        OPTION (RECOMPILE);
+
+        CREATE TABLE #vsec (CuadroFilaID int NOT NULL, Rol char(1) NOT NULL, FechaID int NOT NULL, Valor float NULL);
+        INSERT INTO #vsec (CuadroFilaID, Rol, FechaID, Valor)
+        SELECT fi.CuadroFilaID, t.Rol, a.FechaID, SUM(CAST(a.Saldo AS float) * t.Factor)
+        FROM #filas AS fi
+        INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaID = fi.CuadroFilaID AND t.Fuente = 'CUENTA' AND t.Operacion IS NULL
+        INNER JOIN api.vSaldoAgregado AS a WITH (NOEXPAND) ON a.CuentaID = t.CuentaID
+        INNER JOIN @t AS tt ON tt.TipoEntidad = a.TipoEntidad
+        WHERE @todosSegmentos = 1 OR a.Segmento IN (SELECT Segmento FROM @s)
+        GROUP BY fi.CuadroFilaID, t.Rol, a.FechaID
+        OPTION (RECOMPILE);
+
+        INSERT INTO #vsec (CuadroFilaID, Rol, FechaID, Valor)
+        SELECT t.CuadroFilaID, t.Rol, s.FechaID,
+               t.Factor * CASE WHEN x.Delta IS NULL THEN NULL
+                               WHEN t.Operacion = 'VARIACION_1' THEN x.Delta
+                               WHEN t.Operacion = 'ALZA_1' THEN CASE WHEN x.Delta > 0 THEN x.Delta ELSE 0 END
+                               WHEN t.Operacion = 'BAJA_1' THEN CASE WHEN x.Delta < 0 THEN -x.Delta ELSE 0 END
+                          END
+        FROM #term AS s
+        INNER JOIN dbo.CuadroFilaTermino AS t ON t.CuadroFilaTerminoID = s.CuadroFilaTerminoID
+        LEFT JOIN #term AS p ON p.CuadroFilaTerminoID = s.CuadroFilaTerminoID
+                            AND p.FechaID = DATEDIFF(day, '19500101', EOMONTH(DATEADD(day, s.FechaID, CAST('19500101' AS date)), -1))
+        CROSS APPLY (SELECT s.Saldo - p.Saldo AS Delta) AS x;
+
+        INSERT INTO #base (IFIID, CuadroFilaID, Rol, FechaID, Op, S, V)
+        SELECT 0, v.CuadroFilaID, v.Rol, v.FechaID, o.Op, SUM(v.Valor), CASE WHEN o.Op = 'NIVEL' THEN SUM(v.Valor) END
+        FROM #vsec AS v
+        INNER JOIN #filas AS fi ON fi.CuadroFilaID = v.CuadroFilaID
+        CROSS APPLY (SELECT CASE v.Rol WHEN 'N' THEN fi.OpN ELSE fi.OpD END AS Op) AS o
+        GROUP BY v.CuadroFilaID, v.Rol, v.FechaID, o.Op
+        HAVING COUNT(*) = COUNT(v.Valor);
+    END
 
     IF EXISTS (SELECT 1 FROM #filas WHERE OpN <> 'NIVEL' OR OpD <> 'NIVEL')
         EXEC dbo.AplicarOperacionesTiempo;

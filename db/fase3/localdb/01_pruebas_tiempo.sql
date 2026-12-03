@@ -133,7 +133,7 @@ ELSE BEGIN SET @fallas += 1; PRINT CONCAT(N'FALLA SECTOR SFN01 @1: ', @x); END
 /* ---------- Plantilla: expone las operaciones ---------- */
 DECLARE @p TABLE (CuadroFilaID int, Variante varchar(20), IdSub nvarchar(80), Orden int, Codigo varchar(64), CodigoBase varchar(16),
                   Grupo nvarchar(300), Variable nvarchar(800), Nivel tinyint, SegmentoCredito nvarchar(80), Unidad nvarchar(100),
-                  Calculo varchar(8), OperacionN varchar(16), OperacionD varchar(16));
+                  Calculo varchar(8), OperacionN varchar(16), OperacionD varchar(16), OperacionTermino varchar(16));
 INSERT INTO @p EXEC api.ObtenerPlantilla @CuadroID = 'EFI11';
 IF EXISTS (SELECT 1 FROM @p WHERE Codigo = 'IF002' AND OperacionN = 'ANUALIZADO' AND OperacionD = 'PROMEDIO_DIC_ROA')
    AND NOT EXISTS (SELECT 1 FROM @p WHERE OperacionN IS NULL OR OperacionD IS NULL)

@@ -1,0 +1,89 @@
+parametro,valor,unidad,tipo,fuente
+Precio SQL serverless GP Gen5,0.521758,USD por vCore-hora,Medido,Azure Retail Prices API; East US; consultado 2026-11-05
+Precio SQL serverless por segundo,0.000145,USD por vCore-segundo,Medido,Derivado de 0.521758/3600
+Cupo gratuito SQL,100000,vCore-segundos por mes,Medido,Microsoft Learn; free-offer
+Cupo gratuito SQL en horas,27.78,vCore-hora por mes,Medido,Derivado de 100000/3600
+Almacenamiento gratuito SQL,32,GB datos + 32 GB backup,Medido,Microsoft Learn; free-offer
+Piso facturado serverless,0.67,vCore,Asumido,Regla del prompt (2.02 GB / 3); verificar con min 0.5 vCore en el portal
+Auto-pausa,15,minutos,Asumido,Decisión del modelo; el valor por defecto es 60
+App Service B1 Linux,12.41,USD por mes,Medido,Azure Retail Prices API; 0.017 USD/h x 730 h
+App Service B2 Linux,24.82,USD por mes,Medido,Azure Retail Prices API; 0.034 USD/h x 730 h
+Static Web Apps Standard,9.00,USD por app por mes,Medido,Azure Retail Prices API
+DTU Standard S1,29.4,USD por mes,Medido,Azure Retail Prices API; 0.9677 USD/día x 30.4
+DTU Standard S2,73.6,USD por mes,Medido,Azure Retail Prices API; 2.42 USD/día x 30.4
+DTU Standard S3,147.1,USD por mes,Medido,Azure Retail Prices API; 4.8387 USD/día x 30.4
+GP aprovisionado 2 vCore (solo cómputo),222.2,USD por mes,Medido,Azure Retail Prices API; 0.304434 USD/h x 730; licencia SQL aparte: verificar
+Transferencia de salida gratuita,100,GB por mes,Asumido,verificar; solo confirmada la de Static Web Apps
+Supabase Pro,25,USD por mes,Medido,supabase.com/pricing (vía búsqueda); no estaba en el modelo anterior
+n8n VPS,6-20,USD por mes,Asumido,Rango del prompt; verificar
+DeepSeek v4-pro entrada sin caché (valle),0.66,USD por millón de tokens,Medido,api-docs.deepseek.com/quick_start/pricing; 2026-11-05
+DeepSeek v4-pro entrada con caché (valle),0.022,USD por millón de tokens,Medido,api-docs.deepseek.com/quick_start/pricing
+DeepSeek v4-pro salida (valle),1.98,USD por millón de tokens,Medido,api-docs.deepseek.com/quick_start/pricing
+DeepSeek flash entrada sin caché (valle),0.15,USD por millón de tokens,Medido,api-docs.deepseek.com/quick_start/pricing
+DeepSeek flash salida (valle),0.60,USD por millón de tokens,Medido,api-docs.deepseek.com/quick_start/pricing
+Horario pico DeepSeek,01:00-04:00 y 06:00-10:00,UTC lunes a viernes; el pico cuesta el doble,Medido,api-docs.deepseek.com/quick_start/pricing
+Horario de uso 8:00-18:00 Ecuador,13:00-23:00,UTC; todo en tarifa valle,Medido,Cálculo sobre el horario de DeepSeek
+Modelo de los informes,deepseek-v4-pro con razonamiento,texto,Medido,n8n InfMultiTipo0001; nodo Preparar redacción
+Tokens entrada por informe (ejecución 192),7617,tokens,Medido,n8n ejecución 192; calidad_cartera
+Tokens salida por informe (ejecución 192),9733,tokens,Medido,n8n ejecución 192; 7037 de razonamiento
+Tokens entrada por informe (ejecución 196),7307,tokens,Medido,n8n ejecución 196; solvencia
+Tokens salida por informe (ejecución 196),7251,tokens,Medido,n8n ejecución 196; 5024 de razonamiento
+Tokens entrada por informe (ejecución 197),4243,tokens,Medido,n8n ejecución 197
+Tokens salida por informe (ejecución 197),6904,tokens,Medido,n8n ejecución 197; 5800 de razonamiento
+Tokens entrada por informe (ejecución 198),4321,tokens,Medido,n8n ejecución 198; 1920 con caché
+Tokens salida por informe (ejecución 198),10317,tokens,Medido,n8n ejecución 198; 8980 de razonamiento
+Tokens entrada promedio,5872,tokens,Medido,Promedio de 4 ejecuciones de prueba; muestra pequeña
+Tokens con caché promedio,480,tokens,Medido,Promedio de 4 ejecuciones
+Tokens salida promedio,8551,tokens,Medido,Promedio de 4 ejecuciones; 6710 de razonamiento
+Costo por informe v4-pro (valle),0.0205,USD,Medido,Cálculo con precios y tokens medidos
+Duración de un informe,82-128,segundos,Medido,n8n ejecuciones 192; 196; 197; 198
+Ejecuciones n8n en 60 días,8,ejecuciones,Medido,n8n; todas del 2026-10-23; 4 correctas y 4 con error; una sola por webhook
+Workflows activos,3,workflows,Medido,n8n; solo InfMultiTipo0001 es de DataFinanciera y toca SQL
+Disparadores programados n8n,0,disparadores,Medido,n8n; los 3 activos son webhook
+Despertares por health check,0,por mes,Medido,FuenteDatosHealthCheck.cs; no consulta SQL
+Temporizadores de la API contra SQL,0,por mes,Medido,Búsqueda en el código; solo hay precarga al arrancar
+Revisión de la ventana,10,minutos,Medido,appsettings.json MinutosRevisionVentana; solo con peticiones de usuarios
+Caché de cuadros calculados,200,entradas LRU,Medido,FuenteDatosHibrida.cs; 40 x 5
+Caché por entidad,40,entradas LRU,Medido,appsettings.json MaxEntidadesEnCache
+Caché HTTP,3600,segundos con ETag,Medido,CacheHttpMiddleware.cs
+Caché del frontend,300,segundos,Medido,AnalisisFInanciero/src/services/apiDatos.ts
+Filas de B11,15854668,filas,Medido,MCP sqlserver-bco_coop
+Cortes de B11,32,cortes 2024-01 a 2026-08,Medido,MCP sqlserver-bco_coop
+Filas por corte (último),500964,filas,Medido,MCP sqlserver-bco_coop
+Filas de B11 a 3 años,33.9,millones,Asumido,Proyección: 36 cortes más x 500964 filas
+Factor de crecimiento a 3 años,2.14,veces,Asumido,33.9 M / 15.85 M
+Tamaño de B11 sin índice secundario,589,MB,Medido,get_table_stats (603376 KB)
+Tamaño de B11Temp,670,MB,Medido,get_table_stats (685640 KB; 4006959 filas)
+Tamaño de índices secundarios,pendiente,MB,Asumido,El MCP no tiene permiso; benchmark parte A1
+Carpeta JSON de la API,2.71,GB,Medido,BackendDF/src/BackendDF/Database
+Entidades en BD,379,entidades,Medido,dbo.Ifi
+Entidades en el catálogo de la API,229,entidades,Medido,EntidadesController y contrato; menos que las 350 instituciones esperadas
+Tiempo vVentana (firma),277-498,ms transcurridos,Medido,MCP; proxy de CPU
+Tiempo consulta Pares,377,ms transcurridos,Medido,MCP; réplica simplificada; proxy de CPU
+Tiempo consulta Resumen,32,ms transcurridos,Medido,MCP; réplica simplificada; proxy de CPU
+Tiempo consulta Mercado,55,ms transcurridos,Medido,MCP; réplica simplificada; proxy de CPU
+Tiempo valores EFI06 (una entidad),110,ms transcurridos,Medido,MCP; sin tablas temporales; proxy de CPU
+Tiempo valores SFN06 (sector),383,ms transcurridos,Medido,MCP; sin tablas temporales; proxy de CPU
+Carga masiva REP01 (327 entidades),23,segundos transcurridos,Medido,db/fase3/README.md:93
+CPU por SP de cuadro,0.3,segundos,Asumido,Proxy de 110 ms x 3 por las tablas temporales; benchmark lo reemplaza
+CPU por informe (SQL),1.0,segundos,Asumido,Proxy de 377 + 55 ms con margen; benchmark lo reemplaza
+Llamadas API por sesión,23,llamadas,Asumido,Conteo del código sobre un recorrido supuesto; el flujo de informe semanal no existe en el código
+SPs de SQL por sesión en fallo de caché,4,llamadas,Asumido,EFI04; EFI06 y 2 del Explorador
+CPU por sesión con caché y 100 % de fallos,1.2,segundos,Asumido,4 x 0.3 s
+CPU por sesión sin caché (hipotético),89.5,segundos,Asumido,5 rankings x 16 s + hoja 2 8 s + cuadros 1.5 s
+Usuarios,1050,usuarios,Asumido,Prompt (350 x 3); sin datos reales de uso
+Sesiones por usuario al mes,2 / 1.5 / 1,pesimista / normal / optimista,Asumido,Sin datos de uso
+Tasa de fallo de caché,100 / 70 / 33,% pesimista / normal / optimista,Asumido,LRU de 200 contra ~1400 claves posibles
+Horas pico,20 / 50 / 50,horas por mes pesimista / normal / optimista,Asumido,Prompt
+Uso resto del mes,187 / 50 / 10,horas pesimista / normal / optimista,Asumido,Prompt
+Tramos de uso resto del mes,17 / 20 / 5,tramos con cola de 15 min,Asumido,Decisión del modelo
+Informes al mes,1050 / 350 / 350,informes pesimista / normal / optimista,Asumido,Prompt
+Tokens pesimista,7617 / 10317,entrada / salida,Medido,Máximos observados
+Tokens normal,5872 / 8551,entrada / salida,Medido,Promedios observados
+Tokens optimista,4243 / 6904,entrada / salida,Medido,Mínimos observados
+vCores facturados hora pico hoy,1.00 / 0.67 / 0.67,pesimista / normal / optimista,Asumido,Lo fija la memoria y no la CPU; benchmark parte A2 lo valida
+vCores facturados hora pico 3 años,1.33 / 0.85 / 0.67,pesimista / normal / optimista,Asumido,Crecimiento de memoria por el mayor volumen de datos
+ETL mensual,2.17,vCore-hora,Asumido,1 h a 2 vCore + cola; medir la próxima carga
+Reinicios de la API,2,por mes,Asumido,Cada uno despierta SQL con la precarga
+Registro de accesos,no existe,texto,Medido,Sin tabla de auditoría en la BD ni registro HTTP en la API
+Logs de IIS,sin acceso,texto,Medido,Acceso denegado en este equipo; no es el servidor

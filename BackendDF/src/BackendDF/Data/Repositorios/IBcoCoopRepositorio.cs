@@ -41,5 +41,25 @@ namespace BackendDF.Data.Repositorios
 
         /// <summary><c>api.ObtenerValoresCuadroEntidades</c>: valores calculados por IFIID (claves = id de fila).</summary>
         Task<IReadOnlyDictionary<int, SeriesBd>> ObtenerValoresCuadroEntidadesAsync(string cuadro, IEnumerable<int> ifiIds, string? idSub, CancellationToken ct);
+
+        // ---- Precálculo (Fase 4, db/fase4/02_precalculo_procedimientos.sql) ----
+
+        /// <summary><c>api.ObtenerEstadoCalculo</c>: carga lista para la firma, cuadros vigentes y sectores.</summary>
+        Task<EstadoCalculoBd> ObtenerEstadoCalculoAsync(string firmaB11, CancellationToken ct);
+
+        /// <summary><c>api.CalcularCuadros</c> (minutos; sin límite de tiempo). Devuelve LISTA u OCUPADO.</summary>
+        Task<ResultadoCalculoBd> CalcularCuadrosAsync(IEnumerable<int> ifiIds, int lote, CancellationToken ct);
+
+        /// <summary><c>api.ObtenerValoresPrecalculados</c>. <paramref name="unidades"/> o <paramref name="idSub"/> null = todas.</summary>
+        Task<IReadOnlyList<SeriePrecalculadaBd>> ObtenerValoresPrecalculadosAsync(int cargaId, string cuadro, IEnumerable<int>? unidades,
+            string? idSub, CancellationToken ct);
+
+        /// <summary>
+        /// Varios cuadros precalculados de una unidad en un solo viaje a la BD: un
+        /// <c>api.ObtenerValoresPrecalculados</c> por cuadro en el mismo lote, todas las vistas. Las series
+        /// vuelven sin leer (<see cref="SerieGuardadaBd"/>); un cuadro sin valores queda con la lista vacía.
+        /// </summary>
+        Task<IReadOnlyDictionary<string, IReadOnlyList<SerieGuardadaBd>>> ObtenerSeriesGuardadasAsync(int cargaId,
+            IReadOnlyList<string> cuadros, int unidad, CancellationToken ct);
     }
 }

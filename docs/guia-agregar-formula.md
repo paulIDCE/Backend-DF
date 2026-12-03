@@ -44,6 +44,22 @@ Lo calculan `api.ObtenerValoresCuadroEntidades` (lee `dbo.B11` y `dbo.IndicadorD
 | `CuadroFilaTermino.Rol` | `N`, `D` | `D` solo en `RATIO` |
 | `CuadroFilaTermino.Fuente` | `CUENTA`, `INDICADOR` | `CUENTA` → `CuentaID` (código de cuenta: 14, 1499, 1101…) · `INDICADOR` → `IndicadorCodigo` (`dbo.IndicadorFin.Codigo`). Nunca los dos a la vez |
 | `CuadroFilaTermino.Factor` | número | `1` suma, `-1` resta, `0.09` pondera |
+| `CuadroFilaTermino.Operacion` | `NULL`, `VARIACION_1`, `ALZA_1`, `BAJA_1` | Operación del término, solo en términos de cuenta. Ver "Operación por término", abajo |
+
+### Operación por término
+
+Desde el 2026‑11‑18 (`db/fase3/03`), un término de cuenta puede llevar su propia operación. Se aplica a la cuenta **antes** del factor y de la suma del rol:
+
+| `Operacion` | Valor del término en el mes t |
+|---|---|
+| `NULL` | saldo_t (como siempre) |
+| `VARIACION_1` | saldo_t − saldo_{t−1} |
+| `ALZA_1` | max(saldo_t − saldo_{t−1}, 0) |
+| `BAJA_1` | max(saldo_{t−1} − saldo_t, 0) |
+
+**Cuándo hace falta:** solo cuando la operación no es lineal y va cuenta por cuenta. Ejemplo: las fuentes y usos de EFI04/SFN04. "FUENTES ACTIVO" suma el alza de cada cuenta del activo, que no es el alza del activo total. Si la operación es lineal, como una variación de la suma, va en `OperacionN` de la fila.
+
+**Mes anterior faltante:** si a un término con operación le falta el mes anterior, la fila no tiene valor ese mes. El backend lo marca con `sinHistoriaHasta`.
 
 ### Operaciones en el tiempo
 
@@ -313,3 +329,8 @@ INSERT INTO @t VALUES
 - **Los scripts generados de fase 3 rehacen sus filas.** Si se vuelve a correr `01`, `04` o `07`, las filas que esos scripts tocan vuelven a su fórmula generada. Si cambias una de esas filas, avisa al equipo o actualiza el generador correspondiente en `tools/catalogo/`.
 - **Probar primero en LocalDB** si la fórmula usa una operación nueva o rara (ver `db/fase3/README.md`, sección "Prueba previa en LocalDB").
 - **Guardar el script** en `db/` (p. ej. `db/fase3/09_<descripcion>.sql`) con el encabezado completado, para que quede registro de qué se cambió y por qué.
+- **Con el precálculo de la fase 4 activo** (`db/fase4/README.md`), no hay que hacer nada más.
+  - Al cambiar la fórmula, ese cuadro deja de estar vigente y la API lo calcula en vivo.
+  - En su próxima revisión (como mucho 10 minutos), la API lanza el recálculo: solo de ese cuadro, porque los demás se copian.
+  - Al terminar, la API rearma su contexto y vuelve a leerlo ya calculado.
+  - Para verlo en el momento, se puede ejecutar a mano `EXEC api.CalcularCuadros`.

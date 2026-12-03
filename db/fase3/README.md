@@ -136,6 +136,140 @@ python tools/catalogo/generar_formulas_fase3_paso2b.py
 
 En LocalDB se suman 6 casos a `localdb/01_pruebas_tiempo.sql`: 36 en total, todos correctos.
 
+## Paso 2a — anualizados validados con los saldos de la BD
+
+| # | Script | Qué hace |
+|---|---|---|
+| 9 | `09_anualizados_bd.sql` | **Generado.** Las 17 filas `@<cuenta>A` que seguían en JSON en cada uno de EFI03, SFN03 y REP01 (51 en total) pasan a `SUMA` con `ANUALIZADO` de su cuenta. Es la misma fórmula del paso 2; requiere `03`. Idempotente |
+| 6 | `06_pruebas_tiempo.sql` | Suma las pruebas 16‑18; se omiten con un aviso si `09` no está |
+
+```bash
+sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <usuario> -P <clave> -b -I -f 65001 -i db/fase3/09_anualizados_bd.sql -i db/fase3/06_pruebas_tiempo.sql
+```
+
+**Por qué un paso aparte.** En el paso 2 estas filas quedaron en JSON solo porque su cuenta (5201, 5202, 5301, 5404, 4204…) no aparece en los balances del JSON, que eran la base de comparación.
+
+**Cómo se validó** (detalle en [`anualizados_bd_reporte.md`](anualizados_bd_reporte.md)):
+- La base son los saldos de la propia BD, leídos con los procedimientos que usa la API (`api.ObtenerSaldosEntidades`, `api.ObtenerSaldosAgregado`).
+- Se comparan con el valor publicado en las 229 entidades y los 10 sectores, en los meses reales 2024‑01 → 2026‑08.
+- **0 fallas:** entre 7 016 y 7 243 valores por fila de EFI03 y REP01, y 320 por fila de SFN03. La tolerancia es solo el redondeo del valor publicado.
+- OYS difiere en `@5404A` (anomalía conocida del JSON), y se informa aparte. Los segmentos de cooperativas coinciden sin excepción.
+- **Muchas series son casi todo ceros:** son comisiones que pocas entidades usan. En `@4204A`, `@520115A` y `@520125A`, el JSON y la BD dan 0 en todos los meses.
+
+**Con esto, EFI03 y SFN03 quedan 100 % en la BD,** y la API deja de leer el archivo JSON de la entidad para EFI03. REP01 sigue mixto por sus otras filas.
+
+**Después de ejecutarlo en el servidor:**
+- cambia la firma de EFI03, SFN03 y REP01;
+- la API, con `Calcular = true`, recalcula solo esos tres cuadros (`db/fase4`), y mientras tanto los calcula en vivo.
+
+**Para regenerar:**
+
+```bash
+python -P tools/catalogo/generar_formulas_fase3_paso2a.py
+```
+
+Lee la conexión de `appsettings.json` y necesita `pyodbc`.
+
+**En LocalDB:** `localdb/02_pruebas_anualizados.sql`, después de `09` (se ejecutó dos veces para probar la idempotencia). Cubre:
+- el catálogo, con las 51 filas y su término;
+- valores calculados a mano por entidad y por sector;
+- un mes faltante.
+
+Todo en verde, y `01_pruebas_tiempo.sql` sigue en verde.
+
+## Saldos de depósitos y sus tasas — `10_depositos.sql`
+
+| # | Script | Qué hace |
+|---|---|---|
+| 10 | `10_depositos.sql` | **Generado.** 40 filas: los 14 saldos de depósitos de CAR04 y sus 14 tasas de variación anual, más las 12 filas de EFI10 que seguían en JSON (`SB011` y las `tasa_…` de los saldos). Requiere `03`. Idempotente |
+| 6 | `06_pruebas_tiempo.sql` | Suma las pruebas 19‑21; se omiten con un aviso si `10` no está |
+
+```bash
+sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <usuario> -P <clave> -b -I -f 65001 -i db/fase3/10_depositos.sql -i db/fase3/06_pruebas_tiempo.sql
+```
+
+**Fórmulas** (detalle en [`depositos_reporte.md`](depositos_reporte.md)):
+- **Saldos:** cada fila es la cuenta de la fila de EFI10 con el mismo texto (21, 2101, 210105…, 210330). CAR04 no tiene código en el catálogo: el script identifica sus filas por grupo y texto.
+- **Depósitos a corto plazo (`SB011`):** no es una cuenta, sino 2101 + 2102 + 2103 (vista, reporto y plazo). Es lo mismo que 21 − 2104 − 2105.
+- **Tasas:** 100 × `VARIACION_12` / `RETARDO_12` de su saldo, como las tasas ya cargadas. `tasa_SB2101` es la tasa de la cuenta 2101.
+
+**Validación**, con los saldos de la BD frente al valor publicado (`tools/catalogo/generar_formulas_depositos.py`):
+- **EFI10, 229 entidades: 0 fallas.** Se excluyen e informan 2 238 tasas en que el propio JSON contradice su fila de saldo (historia reprocesada, como en el paso 2) y 9 con 0 publicado.
+- **CAR04, sectores sin cooperativas** (privado, bancos grandes, medianos y pequeños, mutualistas): iguales a la BD sin excepción.
+- **CAR04, sectores con cooperativas** (nacional, popular y solidario, segmentos 1–3): la BD difiere del JSON por la convención C3 (`docs/informe-sav-a-sql.md` §0.2).
+  - Es exactamente la misma diferencia que ya muestran SFN01 y SFN06, que salen de la BD: el JSON publica en CAR04 los mismos saldos que en SFN01.
+  - La fórmula se comprobó con los balances del propio JSON (`base_balances.json`): 0 fallas.
+  - **Al pasar a fórmula, CAR04 queda igual que SFN01 en la aplicación** (popular y solidario, hasta +1,9 %; nacional, hasta +0,5 %; segmentos según `Ifi.Segmento`).
+- **Huecos de B11:** la BD deja vacíos los meses que faltan en B11 para una entidad, o su mes de 12 antes. Son huecos esporádicos, sobre todo en cooperativas chicas, y `tasa_21` ya los tiene.
+
+**No entran** (siguen en JSON): los flujos (MOP, NUM y USD de las operaciones pasivas) y sus tasas, 42 filas en cada cuadro. No salen de los saldos de B11.
+
+**Después de ejecutarlo en el servidor,** cambia la firma de CAR04 y EFI10: la API los recalcula y mientras tanto los calcula en vivo.
+
+**En LocalDB:** `localdb/03_pruebas_depositos.sql`, después de `10` (se ejecutó dos veces). Cubre:
+- el catálogo: los 28 de CAR04 con fórmula y solo los 84 flujos en JSON;
+- valores calculados a mano por entidad y por sector;
+- un mes sin historia y un mes faltante.
+
+Todo en verde, y las pruebas de `09` y del paso 2 siguen en verde.
+
+## Fuentes, usos y resultados — operación por término y `11_fuentes_usos.sql`
+
+FUENTES y USOS no se pueden expresar con una operación sobre la suma de la fila:
+- **Fuente de una cuenta** = max(Δ, 0) y **uso** = max(−Δ, 0), con Δ = saldo del mes − saldo del mes anterior. Es igual para activo, pasivo y patrimonio.
+- **"FUENTES ACTIVO"** suma la fuente de cada cuenta del activo, que no es la fuente del activo total.
+
+Por eso cambia el modelo: **`dbo.CuadroFilaTermino.Operacion`**, una operación por término (`VARIACION_1`, `ALZA_1`, `BAJA_1`) que se aplica a la cuenta antes de sumar. Detalle en `docs/guia-agregar-formula.md`.
+
+| # | Script | Qué hace |
+|---|---|---|
+| 3 | `03_operaciones_tiempo.sql` | **Se vuelve a ejecutar.** Agrega la columna `Operacion` con su CHECK. Los SP de valores la aplican: un término sin su mes anterior deja la fila sin valor ese mes. La plantilla expone `OperacionTermino`. Los cuadros sin operación por término se calculan igual que antes |
+| — | `db/fase4/02_precalculo_procedimientos.sql` | **Se vuelve a ejecutar.** `api.fnFirmaCuadro` incluye la operación del término solo cuando la hay: los cuadros que no la usan no cambian de firma ni se recalculan |
+| 11 | `11_fuentes_usos.sql` | **En el servidor desde el 2026‑11‑18.** 128 filas: las 64 de EFI04 y las 64 de SFN04 que seguían en JSON. Idempotente |
+| 6 | `06_pruebas_tiempo.sql` | Suma las pruebas 22‑24. La prueba 6 deja fuera INGRESOS, GASTOS e INGRESOS − GASTOS: son niveles y tienen valor en 2024‑01, igual que en el JSON. En el servidor: 24 de 24 |
+
+**En el servidor, en este orden** (03 antes que fase 4 · 02, que lo exige):
+
+```bash
+sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <usuario> -P <clave> -b -I -f 65001 -i db/fase3/03_operaciones_tiempo.sql -i db/fase4/02_precalculo_procedimientos.sql -i db/fase3/11_fuentes_usos.sql -i db/fase3/06_pruebas_tiempo.sql
+```
+
+**Fórmulas** (detalle en [`fuentes_usos_reporte.md`](fuentes_usos_reporte.md); las filas no tienen código y se identifican por grupo y texto):
+- **FUENTES / USOS de cada cuenta:** `ALZA_1` / `BAJA_1` de su cuenta.
+  - Activo: 11–19.
+  - Pasivo: 21–29.
+  - Patrimonio: 31–36.
+- **ACTIVO, PASIVOS, PATRIMONIO y TOTAL:** la suma del `ALZA_1` (o `BAJA_1`) de cada cuenta del grupo.
+- **RESULTADOS:**
+  - INGRESOS = saldo de 5; GASTOS = saldo de 4 (acumulados del año).
+  - INGRESOS − GASTOS = 5 − 4.
+  - RESULTADOS + FUENTES − USOS = 5 − 4 + Σ `VARIACION_1` de las 24 cuentas (alza − baja = Δ).
+- **VARIACIÓN MENSUAL** (las 4 que faltaban): deudores por aceptaciones (15), PASIVOS (2), aceptaciones en circulación (24) y prima o descuento en colocación de acciones (32).
+
+**Validación** (`tools/catalogo/generar_formulas_fuentes_usos.py`), con los saldos de la BD frente al valor publicado:
+- **EFI04, 229 entidades: 0 fallas** en unas 7 000 comparaciones por fila, sin ninguna exclusión. Las diferencias de OYS se informan aparte.
+- **SFN04:** igual a la BD en los 5 sectores sin cooperativas. En los 5 con cooperativas, la BD difiere del JSON por C3, como en SFN01; ahí la fórmula se comprobó con los balances del propio JSON: 0 fallas.
+- **Tolerancia:** el JSON publica fuentes y usos con 2 decimales, y sus totales como suma de los valores ya redondeados (Pichincha 2026‑06: 270,49 publicado, 270,4801 exacto). La tolerancia de un total suma el redondeo de cada término. La BD publica el valor exacto.
+
+**Rendimiento:**
+- En el servidor, aplicar la operación a las 24 cuentas para las 229 entidades (unos 870 000 términos-mes) toma alrededor de 1 s.
+- **Precálculo (carga 4, 65 s en total):** EFI04 tardó 25,5 s (19 923 series) y SFN04 22 s (870 series). El SP de sector con operación por término es el más lento por serie, pero se paga una vez por carga.
+- **Servido:** 100 % precalculado, a la par o más rápido que el JSON. Ver `docs/rendimiento/etapa-2c.md`.
+
+**Backend:** lee `OperacionTermino` de la plantilla y marca el primer mes con `sinHistoriaHasta`, como en la variación mensual. Si la BD no tiene la columna, sigue funcionando sin la marca.
+
+**Después de ejecutarlo:**
+- cambia la firma de EFI04 y SFN04, y la API los recalcula (en el servidor, la carga 4; `db/fase4/03` comparó 626 960 valores, 0 distintos);
+- EFI04 y SFN04 quedan 100 % en la BD, y EFI04 deja de leer el JSON de la entidad;
+- conviene reiniciar la API con esta versión para tener la marca del primer mes.
+
+**En LocalDB:** `localdb/04_pruebas_fuentes_usos.sql` (03 y 11 se ejecutaron dos veces). Cubre:
+- el catálogo y la plantilla;
+- valores calculados a mano: alzas y bajas alternadas, meses faltantes, el primer mes y el sector;
+- todo EFI04 comparado con un cálculo independiente con `LAG`: 1 472 valores iguales.
+
+Siguen en verde las pruebas de 09, 10, del paso 2 y del precálculo (`db/fase4/localdb`, `db/fase4/03`).
+
 ## Fuente de los datos por cuadro — `08_origen_cuadros.sql`
 
 `api.ListarCuadros` agrega dos columnas: `FilasBd` (filas `SUMA`/`RATIO`) y `FilasJson` (filas `JSON`). Con ellas, `GET /api/meta` resume cuántos cuadros salen de la BD, del JSON o de ambas (`cuadrosPorFuente`).
