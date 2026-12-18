@@ -18,7 +18,7 @@ las diferencias de la [§ 8](#8-diferencias-con-el-contrato-v10).
 | | |
 |---|---|
 | URL base | `http://localhost:5097/api` (ya es el `VITE_API_URL` de `public/config/routes.json`) |
-| Métodos | Solo `GET` |
+| Métodos | `GET`, y un `POST` para las notas con IA (§ 5.13) |
 | Formato | JSON, campos en español camelCase, `null` explícito cuando no hay valor |
 | Autenticación | `Authorization: Bearer <access_token de Supabase>` en todo `/api/**` salvo `/api/health` |
 | Errores | Envelope `{ success, message, detalle, errorCode, traceId, status, data }` (ya lo interpreta `src/utils/apiError.ts`) |
@@ -422,6 +422,71 @@ Reemplaza el "Datos actualizados" del hub, que hoy muestra la hora actual:
 ### 5.11 `GET /api/health` (sin token)
 
 Responde `{ "status": "Healthy" | "Degraded" | "Unhealthy", "detalle": "..." }`.
+
+### 5.12 `GET /api/noticias` (Modo Reportero)
+
+Detecta los cambios relevantes de las entidades en un corte. Son reglas fijas, sin IA. El código está en
+`Logic/Dominio/DetectorNoticias.cs`.
+
+| Query | Descripción |
+|---|---|
+| `fecha` | Corte `YYYY-MM`. Por defecto, `ultimoCorteComun` de `/api/meta`; uno posterior devuelve 400 |
+| `entidad` | Solo las noticias de una entidad |
+| `tipo` | `banco` \| `cooperativa` \| `mutualista` |
+| `tema` | `morosidad` \| `depositos` \| `cartera` \| `roa` \| `roe` \| `resultado` \| `ranking` |
+| `limite` | 1 a 200 (20 por defecto) |
+
+| Regla | Cuenta | Es noticia si |
+|---|---|---|
+| `MOROSIDAD_MES` / `MOROSIDAD_ANIO` | `IF012` | Cambia 1 punto en un mes / 3 en un año |
+| `DEPOSITOS_MES` / `CARTERA_MES` | `@21` / `@14` | Cambia 5 % en un mes |
+| `DEPOSITOS_ANIO` / `CARTERA_ANIO` | `@21` / `@14` | Sube 50 % o baja 10 % en un año |
+| `ROA_ANIO` / `ROE_ANIO` | `IF002` / `IF004` | Cambia 1 punto / 10 puntos en un año |
+| `RESULTADO_ANIO` | `Gan_Eje` | Pasa de ganancia a pérdida, o al revés, contra el mismo mes del año anterior |
+| `RANKING_ANIO` | `@1` | Cambia de puesto por activos dentro de los 20 primeros del catálogo, en un año |
+
+- **`puntaje`** (0 a 100): 40 % magnitud, 30 % tamaño de la entidad y 30 % rareza frente a las de su tipo.
+- **`relacionadas`**: otras reglas que cuentan el mismo hecho de la entidad (p. ej. ROA, ROE y resultado).
+  `total` cuenta las noticias ya agrupadas.
+- **`cobertura`**: cuántas entidades pudo evaluar cada regla. Un valor ausente o en 0 no se evalúa, porque
+  en el origen el 0 puede significar "sin dato".
+- **`advertencias`**: en una noticia, motivos para revisar el dato antes de publicar; en la respuesta,
+  reglas que no tuvieron ningún dato en ese corte.
+- El `ETag` depende solo de los datos. Tras cambiar un umbral en el código, el navegador puede seguir
+  mostrando la respuesta anterior: hay que recargar sin caché.
+
+### 5.13 `POST /api/noticias/nota` (Modo Reportero, con IA)
+
+Redacta el borrador de una nota. Es el único `POST` de la API y no modifica datos.
+
+```
+POST /api/noticias/nota
+{ "clave": "MOROSIDAD_MES|COAC___CHUNCHI_LTDA|2026-07" }
+```
+
+La `clave` viene de `GET /api/noticias`. La de una noticia `relacionada` devuelve la nota de su principal.
+
+| Campo | Contenido |
+|---|---|
+| `titular`, `entradilla`, `cuerpo` | El texto, con las cifras ya puestas |
+| `estado` | Siempre `borrador`: una persona debe aprobarlo antes de publicar |
+| `redactadaPorIa` | `false` si la IA no pasó la verificación en dos intentos; el texto es de plantilla |
+| `cifras` | Los datos citados, para comprobarlos |
+| `grafico` | Serie sugerida; `consulta` es la ruta de la API que trae los datos |
+| `advertencias` | Motivos para revisar antes de publicar |
+| `noticia` | El hallazgo del detector |
+
+- **Las cifras no las escribe la IA.** Escribe marcadores (`{{morosidad_mes.actual}}`) y el backend pone los
+  valores. Se rechaza un texto con números escritos a mano, causas, consejos o récords. El filtro reconoce
+  palabras, no significados: no reemplaza la lectura de un editor.
+- **Errores propios:** 429 `LIMIT_EXCEEDED` (tope diario) y 503 `SERVICE_UNAVAILABLE` (IA sin configurar o
+  sin responder).
+- **Gasto:** cada nota se paga una vez y queda en memoria hasta que cambian los datos o se reinicia la API.
+  El tope es `Redaccion:MaxLlamadasPorDia`, por instancia; se reinicia con la API.
+- **Configuración:** sección `Redaccion` de `appsettings.json`. La clave va aparte:
+  `dotnet user-secrets set "Redaccion:ApiKey" "<clave>"` en desarrollo, o la variable de entorno
+  `Redaccion__ApiKey` en el servidor. Para un proveedor distinto de DeepSeek se cambian `UrlBase` y
+  `Modelo`, y se quita `Razonamiento`.
 
 ---
 

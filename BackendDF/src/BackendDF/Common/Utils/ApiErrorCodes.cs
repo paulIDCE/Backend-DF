@@ -12,6 +12,12 @@ namespace BackendDF.Common.Utils
         /// <summary>404: cuadro, entidad o cuenta inexistente.</summary>
         public const string NotFound = "NOT_FOUND";
 
+        /// <summary>429: se alcanzó el tope diario de notas con IA.</summary>
+        public const string LimitExceeded = "LIMIT_EXCEEDED";
+
+        /// <summary>503: un servicio externo (la IA) no responde o no está configurado.</summary>
+        public const string ServiceUnavailable = "SERVICE_UNAVAILABLE";
+
         /// <summary>500: error no controlado o archivo corrupto.</summary>
         public const string InternalError = "INTERNAL_ERROR";
 
@@ -20,6 +26,8 @@ namespace BackendDF.Common.Utils
             400 => ValidationError,
             401 => Unauthorized,
             404 => NotFound,
+            429 => LimitExceeded,
+            503 => ServiceUnavailable,
             _ => InternalError
         };
     }

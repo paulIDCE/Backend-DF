@@ -87,13 +87,14 @@ builder.Services.AddSwaggerGen(c =>
 });
 
 // ---------------------------------------------------------------------------
-// CORS — solo los orígenes de Cors:Origenes. La API es de solo lectura (GET).
+// CORS — solo los orígenes de Cors:Origenes. La API es de solo lectura: el único POST pide una nota
+// con IA, que no modifica datos.
 // ---------------------------------------------------------------------------
 var corsSettings = builder.Configuration.GetSection("Cors").Get<CorsSettings>() ?? new CorsSettings();
 builder.Services.AddCors(options =>
     options.AddPolicy("CorsPolicy", policy =>
         policy.WithOrigins(corsSettings.Origenes)
-              .WithMethods(HttpMethods.Get)
+              .WithMethods(HttpMethods.Get, HttpMethods.Post)
               .AllowAnyHeader()
               .WithExposedHeaders(CabecerasApi.CodigosNoEncontrados, "ETag")));
 

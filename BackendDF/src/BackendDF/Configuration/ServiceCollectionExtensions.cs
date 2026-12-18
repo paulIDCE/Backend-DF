@@ -2,6 +2,7 @@ using BackendDF.Common.Utils;
 using BackendDF.Data.FuenteHibrida;
 using BackendDF.Data.FuenteJson;
 using BackendDF.Data.FuenteSql;
+using BackendDF.Data.Ia;
 using BackendDF.Data.Interfaces;
 using BackendDF.Data.Repositorios;
 using BackendDF.Logic.Interfaces;
@@ -61,6 +62,16 @@ namespace BackendDF.Configuration
             services.AddScoped<IRankingService, RankingService>();
             services.AddScoped<ISistemaService, SistemaService>();
             services.AddScoped<IMetaService, MetaService>();
+            services.AddScoped<INoticiasService, NoticiasService>();
+
+            // ---- Redacción con IA (Modo Reportero) ----
+            services.Configure<RedaccionSettings>(configuration.GetSection("Redaccion"));
+            services.AddHttpClient(ClienteIaHttp.NombreHttp, (sp, http) =>
+                http.Timeout = TimeSpan.FromSeconds(sp.GetRequiredService<IOptions<RedaccionSettings>>().Value.TimeoutSegundos));
+            services.AddSingleton<IClienteIa, ClienteIaHttp>();
+            // Singleton: la caché de notas y el tope diario son de toda la app.
+            services.AddSingleton<RedactorNotas>();
+            services.AddScoped<INotasService, NotasService>();
 
             return services;
         }

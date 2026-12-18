@@ -66,7 +66,7 @@ sin token. Con `Auth:Habilitada=false` fuera de Development la API no arranca.
 
 ---
 
-## Endpoints (todos `GET`)
+## Endpoints (`GET`, salvo donde se indica)
 
 | Endpoint | Qué devuelve |
 |---|---|
@@ -79,6 +79,8 @@ sin token. Con `Auth:Habilitada=false` fuera de Development la API no arranca.
 | `/api/cuadros/{id}?sector=&entidad=&analisis=&credito=&desde=&hasta=&notas=` | Un cuadro filtrado |
 | `/api/rankings?cuenta=&fecha=&agrupacion=&entidad=` | Ranking por sector, activos, provincia o todas |
 | `/api/sistema/series?codigos=&sectores=&cuadros=&desde=&hasta=` | Series de los sectores |
+| `/api/noticias?fecha=&entidad=&tipo=&tema=&limite=` | Modo Reportero: cambios relevantes de un corte, por importancia |
+| `POST /api/noticias/nota` | Modo Reportero: borrador de nota con IA. Requiere `Redaccion:ApiKey` (guía § 5.13) |
 | `/api/meta` | Versión de datos, cobertura por fuente y advertencias |
 | `/api/health` | `Healthy` / `Degraded` / `Unhealthy` (sin auth) |
 

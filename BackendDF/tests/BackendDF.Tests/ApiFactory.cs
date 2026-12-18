@@ -1,9 +1,12 @@
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text;
+using BackendDF.Data.Interfaces;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 
@@ -35,6 +38,8 @@ namespace BackendDF.Tests
                 ["Auth:JwksUrl"] = "",
                 ["Auth:Secreto"] = Secreto
             }));
+            // Las pruebas nunca llaman (ni pagan) a la IA real.
+            builder.ConfigureTestServices(s => s.AddSingleton<IClienteIa>(new IaFalsa()));
         }
 
         /// <summary>Cliente con un token válido.</summary>
