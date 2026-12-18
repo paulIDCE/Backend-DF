@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Credenciales del ETL en R
+.Renviron
+.Rhistory

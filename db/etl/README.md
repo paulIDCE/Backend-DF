@@ -1,0 +1,121 @@
+# ETL de los archivos de RStudio (`.rds`) a `idce_bco_coop`
+
+Cinco ETL llevan los `.rds` del pipeline en R a la base. Cada uno tiene dos piezas: un script R (`tools/etl/r/etl_<proceso>.R`) que lee el `.rds` y lo escribe en su `dbo.Tmp<Proceso>`, y un procedimiento `dbo.sp_<proceso>` con todas las opciones (`T`, `V`, `BD`, `R`, y en la etapa B `C` y `M`).
+
+| ETL | Archivo | Tmp | Procedimiento | Destino |
+|---|---|---|---|---|
+| 1 | `colocaciones.rds` | `TmpColocaciones` | `sp_colocaciones` | `colocaciones`, `TipoCredito`, `Provincia`, `Canton` |
+| 2 | `captaciones.rds` | `TmpCaptaciones` | `sp_captaciones` | `captaciones`, `TipoDeposito`, `Provincia`, `Canton` |
+| 3 | `base_sis.rds` (cuentas `@`) | `TmpBaseSis` | `sp_baseSis` | `Ifi`, `IfiPeriodo`, `B11` |
+| 4 | `base_sis.rds` (calculadas) | `TmpBaseSisIndicadores` | `sp_baseSisIndicadores` | `IndicadorFin`, `IndicadorData` |
+| 5 | `base_sector.rds` | `TmpBaseSector` | `sp_baseSector` | solo informe de paridad |
+
+- **Etapa A** (del `.rds` a la `Tmp`): sus novedades y errores van a `dbo.ObservacionesCargaTmp`.
+- **Etapa B** (de la `Tmp` a las definitivas, `MERGE`): su resultado va a `dbo.BitacoraCargaData`.
+
+## Archivos
+
+| Archivo | Qué hace |
+|---|---|
+| `00_registro_carga.sql` | Crea `ObservacionesCargaTmp` y `BitacoraCargaData` con sus restricciones e índices |
+| `01_seguridad_etl.sql` | Crea el rol `etl_carga`: escribe y lee observaciones (no las borra ni cambia), lee la bitácora. Incluye, comentado, cómo crear el usuario `etl_df` |
+| `10_colocaciones_tmp.sql` | Fase 1: crea `TmpColocaciones` y `sp_colocaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
+| `20_captaciones_tmp.sql` | Fase 2: crea `TmpCaptaciones` y `sp_captaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
+| `99_rollback.sql` | Borra los objetos de los ETL (fase 2: `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
+| `localdb/` | Pruebas con una base vacía de LocalDB (nunca en el servidor) |
+
+En R (`tools/etl/r/`):
+
+| Archivo | Qué hace |
+|---|---|
+| `comun.R` | `conectar()`, `nuevo_lote()`, `info_archivo()`, `hash_archivo()`, `fecha_a_fechaid()`, `normalizar_ruc()`, `observar()`, `proteger()`, `escribir_tmp()`, `ejecutar_sp()` y `etapa_a_tabular()` (la etapa A completa de un `.rds` tabular) |
+| `etl_colocaciones.R` | Fase 1: `colocaciones.rds` → `TmpColocaciones`, valida (`V`), cuadra contra el `.rds` (`R`) y deja el `RESUMEN_CARGA` |
+| `etl_captaciones.R` | Fase 2: lo mismo con `captaciones.rds` → `TmpCaptaciones` (`Tamaño` llega como `Tamano`) |
+| `probar_conexion.R` | Comprueba la conexión, que el usuario no sea `sysadmin`, los permisos y `ETL_RDS_DIR` (solo lectura) |
+| `pruebas_comun.R` | Pruebas de `comun.R` contra LocalDB |
+| `.Renviron.example` | Variables de entorno de la conexión; copiar como `tools/etl/r/.Renviron` (está en `.gitignore`) |
+
+## Fase 0 en el servidor
+
+1. Tablas y rol, con un usuario administrador:
+
+   ```bash
+   sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <admin> -P <clave> -b -I -f 65001 -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql
+   ```
+
+2. Usuario del ETL, **una vez y a mano**, con una contraseña generada por ustedes (bloque comentado al final de `01_seguridad_etl.sql`): `CREATE LOGIN etl_df`, `CREATE USER etl_df` y `ALTER ROLE etl_carga ADD MEMBER etl_df`.
+3. En la máquina que corre R: copiar `tools/etl/r/.Renviron.example` como `tools/etl/r/.Renviron` (los scripts lo leen solos, desde cualquier carpeta), completar `ETL_SQL_PASSWORD` y `ETL_RDS_DIR` con los valores de esa máquina, y comprobar:
+
+   ```bash
+   Rscript tools/etl/r/probar_conexion.R
+   ```
+
+   Debe terminar con `Conexión y permisos del ETL: OK`.
+
+**Requisitos de la máquina con R:** R 4.5 con `DBI`, `odbc`, `data.table` y `digest`; ODBC Driver 17 u 18 for SQL Server (`comun.R` elige el más nuevo). Con el driver 18 el cifrado viene activado: si el servidor usa un certificado propio, poner `ETL_SQL_TRUST_CERT=yes`.
+
+## Fase 1 en el servidor: colocaciones a Tmp
+
+1. Con un usuario administrador (en SSMS o con `sqlcmd`), una vez y cada vez que cambie el script:
+
+   ```bash
+   sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <admin> -P <clave> -b -I -f 65001 -i db/etl/10_colocaciones_tmp.sql
+   ```
+
+   Crea `dbo.TmpColocaciones`, `dbo.sp_colocaciones` (en *Programmability → Stored Procedures*) y los permisos de `etl_carga`.
+2. Cada carga, con el usuario del ETL (lee `tools/etl/r/.Renviron`):
+
+   ```bash
+   Rscript tools/etl/r/etl_colocaciones.R                 # desde 2024-01 (convención C1)
+   Rscript tools/etl/r/etl_colocaciones.R --desde=2016-01 # toda la historia del .rds
+   ```
+
+   Termina con `==> COLOCACIONES: ... cuadre OK, 0 errores ...` y el lote. Código de salida 1 si hay algún `ERROR`.
+3. Revisar las observaciones del lote:
+
+   ```sql
+   SELECT Severidad, Tipo, FechaID, Clave, Detalle, Filas, ValorControl, Accion
+   FROM dbo.ObservacionesCargaTmp WHERE LoteCarga = '<lote>'
+   ORDER BY CASE Severidad WHEN 'ERROR' THEN 1 WHEN 'AVISO' THEN 2 ELSE 3 END, Tipo, FechaID;
+   EXEC dbo.sp_colocaciones @i_opcion = 'BD';   -- filas con la clave repetida
+   EXEC dbo.sp_colocaciones @i_opcion = 'R';    -- filas y sumas por mes
+   ```
+
+**Validaciones de `sp_colocaciones 'V'`:** `CAMPO_VACIO` (ERROR), `CLAVE_DUPLICADA`, `TOTAL_NO_CUADRA` (diferencia mayor a 0,01), `PROVINCIA_INVALIDA` (fuera de 01-24), `CANTON_INVALIDO` (no es de 4 dígitos o no empieza por su provincia), `CANTON_VARIOS_NOMBRES`, `MAPA_REPETIDO` y `RUC_SIN_IFI`, todas AVISO; `MES_INCOMPLETO`: ERROR si un sector que estaba el mes anterior no tiene entidades (el `MERGE` borraría ese sector del mes), AVISO si sus entidades caen más del 20 % (sectores con 10 o más). Desde R: `CUADRE_NO_COINCIDE` (ERROR), `COLUMNA_FALTANTE`, `COLUMNA_NO_IDENTICA` y `ERROR_EXTRACCION`.
+
+**Resultado en LocalDB (2026‑12‑17), desde 2024‑01:** 535 067 filas, 32 meses, 73 s, cuadre OK, 0 errores y 279 avisos: 240 RUC sin `Ifi` (en LocalDB solo hay 2), 31 meses con `TOTAL` que no cuadra (614 filas), 3 cantones inválidos (`NA`, `1402` en la provincia 13, `2302` en la 08), el `1402` también llamado "1302 - BOLÍVAR", 3 códigos de mapa repetidos y la provincia 99 (64 filas).
+
+**Resultado en el servidor (2026‑12‑17, lote `A5DF2355-9EF7-4118-8F88-53D0F3577A59`):** 535 067 filas, 32 meses, cuadre OK, 0 errores, 41 avisos, 258 s. Solo 2 RUC sin `Ifi`: CONAFIPS (`1768168480001`) y Caja Central Financoop (`1791708040001`). **2026‑08 viene incompleto en el `.rds`:** 2 278 filas, solo bancos privados y banca pública; faltan las cooperativas.
+
+> Los `.R` se ejecutan en una terminal con `Rscript`, no en SSMS: SQL Server no entiende R.
+
+## Fase 2 en el servidor: captaciones a Tmp
+
+Igual que la fase 1, con `db/etl/20_captaciones_tmp.sql` (crea `dbo.TmpCaptaciones` y `dbo.sp_captaciones`) y `Rscript tools/etl/r/etl_captaciones.R`. Clave: `FechaID`, `cod_cant`, `RUC`, `tipo_deposito`; medidas `Saldo`, `Cuentas` y `Clientes` (las dos últimas enteras); el cuadre es sobre `Saldo`. Mismas validaciones, sin `TOTAL_NO_CUADRA`.
+
+**Resultado en LocalDB (2026‑12‑17), desde 2024‑01:** 273 866 filas, 32 meses, 37 s, cuadre OK, 1 error (`MES_INCOMPLETO` 2026‑08: 0 cooperativas frente a 199 en 2026‑07) y 241 avisos: 238 RUC sin `Ifi` (en LocalDB solo hay 2), 223 filas con el cantón fuera de su provincia y 2 códigos `shp_pro` repetidos. Con la misma validación, colocaciones también marca 2026‑08 como `ERROR` (0 cooperativas frente a 207).
+
+## Volver atrás
+
+```bash
+sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <admin> -P <clave> -b -I -f 65001 -i db/etl/99_rollback.sql
+```
+
+Borra el historial de observaciones y de la bitácora. El rol `etl_carga` se conserva si todavía tiene miembros: quitar antes a `etl_df` (`ALTER ROLE etl_carga DROP MEMBER etl_df`).
+
+## Pruebas en LocalDB
+
+```bash
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/localdb/01_pruebas_fase0.sql
+$env:ETL_RENVIRON='ninguno'; $env:ETL_SQL_SERVER='(localdb)\MSSQLLocalDB'; $env:ETL_RDS_DIR='<carpeta de los .rds>'
+Rscript tools/etl/r/etl_colocaciones.R    # sale con código 1 por el MES_INCOMPLETO de 2026-08
+Rscript tools/etl/r/etl_captaciones.R     # ídem
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql
+Rscript tools/etl/r/pruebas_comun.R
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/99_rollback.sql -i db/etl/99_rollback.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -i db/fase3/localdb/99_borrar.sql
+```
+
+**Resultado al 2026‑12‑17:** fase 0, 11 de 11 pruebas SQL (con los scripts aplicados dos veces); fase 1, 12 de 12 tras la carga real del `.rds`; fase 2 (captaciones), 7 de 7; 20 de 20 de `comun.R`. La vuelta atrás, ejecutada dos veces, deja la base sin los objetos.
+
+**Qué cubre:** valores por defecto y restricciones de las dos tablas; el rol escribe observaciones pero no las borra ni escribe la bitácora; `fecha_a_fechaid` igual a `dbo.fn_fechaid`; RUC con el 0 inicial; tildes; ceros guardados y NA como NULL; escritura por mes; `observar()` no tapa el error original; `ejecutar_sp()` y `escribir_tmp()` rechazan nombres fuera de `sp_*` y `Tmp*`; `conectar()` rechaza `sa`.

@@ -1,0 +1,12 @@
+# Copiar como tools/etl/r/.Renviron (junto a este archivo) y completar. Los scripts lo leen solos,
+# desde cualquier carpeta. Está en .gitignore: nunca subir la contraseña.
+# Es configuración de cada máquina: en otra máquina o servidor, poner allí sus propios valores.
+ETL_SQL_SERVER=192.168.1.5
+ETL_SQL_DATABASE=idce_bco_coop
+ETL_SQL_USER=etl_df
+ETL_SQL_PASSWORD=
+# ETL_ODBC_DRIVER=ODBC Driver 17 for SQL Server
+# ETL_SQL_ENCRYPT=no
+# ETL_SQL_TRUST_CERT=yes
+# Carpeta donde están los .rds en ESTA máquina
+ETL_RDS_DIR=C:/Users/<usuario>/Downloads/DATA FINACIERO/Ultimos dato - DF/Nueva carpeta
