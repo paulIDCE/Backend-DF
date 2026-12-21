@@ -21,7 +21,8 @@ Cinco ETL llevan los `.rds` del pipeline en R a la base. Cada uno tiene dos piez
 | `01_seguridad_etl.sql` | Crea el rol `etl_carga`: escribe y lee observaciones (no las borra ni cambia), lee la bitácora. Incluye, comentado, cómo crear el usuario `etl_df` |
 | `10_colocaciones_tmp.sql` | Fase 1: crea `TmpColocaciones` y `sp_colocaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
 | `20_captaciones_tmp.sql` | Fase 2: crea `TmpCaptaciones` y `sp_captaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
-| `99_rollback.sql` | Borra los objetos de los ETL (fase 2: `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
+| `30_basesis_tmp.sql` | Fase 2: crea `TmpBaseSis`, `TmpBaseSisEntidad` y `sp_baseSis` (opciones `T`, `V`, `BD`, `R`; `V` compara contra `B11`) y da los permisos al rol |
+| `99_rollback.sql` | Borra los objetos de los ETL (fase 2: `sp_baseSis`, `TmpBaseSis`, `TmpBaseSisEntidad`, `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
 | `localdb/` | Pruebas con una base vacía de LocalDB (nunca en el servidor) |
 
 En R (`tools/etl/r/`):
@@ -31,6 +32,7 @@ En R (`tools/etl/r/`):
 | `comun.R` | `conectar()`, `nuevo_lote()`, `info_archivo()`, `hash_archivo()`, `fecha_a_fechaid()`, `normalizar_ruc()`, `observar()`, `proteger()`, `escribir_tmp()`, `ejecutar_sp()` y `etapa_a_tabular()` (la etapa A completa de un `.rds` tabular) |
 | `etl_colocaciones.R` | Fase 1: `colocaciones.rds` → `TmpColocaciones`, valida (`V`), cuadra contra el `.rds` (`R`) y deja el `RESUMEN_CARGA` |
 | `etl_captaciones.R` | Fase 2: lo mismo con `captaciones.rds` → `TmpCaptaciones` (`Tamaño` llega como `Tamano`) |
+| `etl_baseSis.R` | Fase 2: `base_sis.rds` (ancho) → cuentas `@<código>` en largo a `TmpBaseSis` y datos de la entidad a `TmpBaseSisEntidad`; sin `--desde`, los últimos 3 meses |
 | `probar_conexion.R` | Comprueba la conexión, que el usuario no sea `sysadmin`, los permisos y `ETL_RDS_DIR` (solo lectura) |
 | `pruebas_comun.R` | Pruebas de `comun.R` contra LocalDB |
 | `.Renviron.example` | Variables de entorno de la conexión; copiar como `tools/etl/r/.Renviron` (está en `.gitignore`) |
@@ -95,6 +97,21 @@ Igual que la fase 1, con `db/etl/20_captaciones_tmp.sql` (crea `dbo.TmpCaptacion
 
 **Resultado en LocalDB (2026‑12‑17), desde 2024‑01:** 273 866 filas, 32 meses, 37 s, cuadre OK, 1 error (`MES_INCOMPLETO` 2026‑08: 0 cooperativas frente a 199 en 2026‑07) y 241 avisos: 238 RUC sin `Ifi` (en LocalDB solo hay 2), 223 filas con el cantón fuera de su provincia y 2 códigos `shp_pro` repetidos. Con la misma validación, colocaciones también marca 2026‑08 como `ERROR` (0 cooperativas frente a 207).
 
+## Fase 2 en el servidor: base_sis (cuentas) a Tmp
+
+Igual que la fase 1, con `db/etl/30_basesis_tmp.sql` (crea `dbo.TmpBaseSis`, `dbo.TmpBaseSisEntidad` y `dbo.sp_baseSis`) y:
+
+```bash
+Rscript tools/etl/r/etl_baseSis.R                  # últimos 3 meses del .rds
+Rscript tools/etl/r/etl_baseSis.R --desde=2026-01  # desde un mes
+```
+
+`base_sis.rds` trae una fila por entidad y mes con unas 2.350 columnas `@`. Las 1.989 con código numérico son cuentas contables y pasan a largo a `TmpBaseSis` (`FechaID`, `RUC`, `cuenta`, `Saldo`; los ceros se guardan, los NA no). Las 364 con código no numérico (`149905_nuevo`, `1499_acum`...) no son cuentas de `B11`: se anotan como `CUENTA_NO_CONTABLE` y quedan para el ETL 4. Los 3 meses por defecto son el nuevo y dos que ya están en `B11`, para compararlos. El cuadre es sobre `Saldo`.
+
+**Validaciones de `sp_baseSis 'V'`:** ERROR: `CAMPO_VACIO`, `CLAVE_DUPLICADA`, `ENTIDAD_SIN_DATOS` (entidad con cuentas y sin fila de entidad, o al revés) y `MES_INCOMPLETO` cuando un tipo de entidad que estaba el mes anterior no tiene entidades. AVISO: `RUC_SIN_IFI`, `SEGMENTO_INVALIDO` (válidos: S1-S5 en cooperativas, el mismo tipo en el resto), `CUENTA_NUEVA` con saldos (no está en `dbo.Cuenta`; INFO si todo es cero), `MES_INCOMPLETO` si las entidades caen más del 20 %. Contra `B11`, en los meses que ya tiene: `COMPARACION_B11` (INFO, resumen por mes), `DIFERENCIA_B11` (AVISO, por entidad: saldos distintos, entidad solo en el `.rds` o solo en `B11`) y `CUENTA_SIN_B11` (cuenta de `dbo.Cuenta` que `B11` no guarda ese mes). Los meses que `B11` no tiene salen como `MES_NUEVO` (INFO).
+
+**Resultado en LocalDB (2026‑12‑21), últimos 3 meses (2026‑07 a 2026‑09):** 1 933 308 filas en `TmpBaseSis` (324 entidades × 1.989 cuentas × 3 meses) y 972 en `TmpBaseSisEntidad`, 382 s, cuadre OK, 0 errores y 1 659 avisos: 1 262 cuentas nuevas con saldos y 727 en cero (`Cuenta` vacía en LocalDB), 340 RUC sin `Ifi` (en LocalDB solo hay 2) y 57 combinaciones de segmento y tipo no válidas (`EM` en cooperativas, entre otras). Con `B11` vacía, los 3 meses son `MES_NUEVO`. Todavía no se ejecutó en el servidor.
+
 ## Volver atrás
 
 ```bash
@@ -106,16 +123,17 @@ Borra el historial de observaciones y de la bitácora. El rol `etl_carga` se con
 ## Pruebas en LocalDB
 
 ```bash
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/localdb/01_pruebas_fase0.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/localdb/01_pruebas_fase0.sql
 $env:ETL_RENVIRON='ninguno'; $env:ETL_SQL_SERVER='(localdb)\MSSQLLocalDB'; $env:ETL_RDS_DIR='<carpeta de los .rds>'
 Rscript tools/etl/r/etl_colocaciones.R    # sale con código 1 por el MES_INCOMPLETO de 2026-08
 Rscript tools/etl/r/etl_captaciones.R     # ídem
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql
+Rscript tools/etl/r/etl_baseSis.R         # unos 6 minutos (1,9 millones de filas)
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
 Rscript tools/etl/r/pruebas_comun.R
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/99_rollback.sql -i db/etl/99_rollback.sql
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -i db/fase3/localdb/99_borrar.sql
 ```
 
-**Resultado al 2026‑12‑17:** fase 0, 11 de 11 pruebas SQL (con los scripts aplicados dos veces); fase 1, 12 de 12 tras la carga real del `.rds`; fase 2 (captaciones), 7 de 7; 20 de 20 de `comun.R`. La vuelta atrás, ejecutada dos veces, deja la base sin los objetos.
+**Resultado al 2026‑12‑17:** fase 0, 11 de 11 pruebas SQL (con los scripts aplicados dos veces); fase 1, 12 de 12 tras la carga real del `.rds`; fase 2 (captaciones), 7 de 7; 20 de 20 de `comun.R`. Al 2026‑12‑21: fase 2 (base_sis cuentas), 7 de 7 tras la carga real de los últimos 3 meses. La vuelta atrás, ejecutada dos veces, deja la base sin los objetos.
 
 **Qué cubre:** valores por defecto y restricciones de las dos tablas; el rol escribe observaciones pero no las borra ni escribe la bitácora; `fecha_a_fechaid` igual a `dbo.fn_fechaid`; RUC con el 0 inicial; tildes; ceros guardados y NA como NULL; escritura por mes; `observar()` no tapa el error original; `ejecutar_sp()` y `escribir_tmp()` rechazan nombres fuera de `sp_*` y `Tmp*`; `conectar()` rechaza `sa`.
