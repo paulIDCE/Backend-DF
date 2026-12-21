@@ -6,13 +6,17 @@
    que dbo.fn_fechaid(EOMONTH(fecha)). La columna Tamaño del .rds se llama Tamano. Cuentas y
    Clientes son enteros (R los redondea y avisa si traen decimales).
 
-   dbo.sp_captaciones, opciones de la etapa A (la etapa B agregará 'C' y 'M'):
+   dbo.sp_captaciones, opciones de la etapa A (la etapa B agregará 'M'):
      'T'   vacía TmpCaptaciones.
      'V'   valida y escribe en ObservacionesCargaTmp (Origen 'SQL'); requiere @i_loteCarga.
            Devuelve el resumen por severidad y tipo. MES_INCOMPLETO es ERROR cuando un sector que
            estaba el mes anterior no trae ninguna entidad (el MERGE de la etapa B lo borraría).
      'BD'  filas con la clave (FechaID, cod_cant, RUC, tipo_deposito) repetida, para revisarlas.
      'R'   cuadre por mes: filas y sumas de Saldo, Cuentas y Clientes.
+   Etapa B (fase 3):
+     'C'   llena Provincia, Canton y TipoDeposito con lo que falta, desde toda la Tmp y aplicando
+           CorreccionGeografica (dbo.sp_catalogosEtl, en 40_catalogos_definitivas.sql). Deja una
+           fila por catálogo en BitacoraCargaData.
    @i_fechaid limita 'V', 'BD' y 'R' a un mes (NULL = todos). @i_archivoOrigen, @i_fechaArchivo y
    @i_hashArchivo identifican el .rds en las observaciones que escribe el procedimiento.
 
@@ -81,6 +85,27 @@ BEGIN
         IF @i_opcion = 'T'
         BEGIN
             TRUNCATE TABLE dbo.TmpCaptaciones;
+            RETURN;
+        END
+
+        /* ---------- C: catálogos (etapa B) ---------- */
+        IF @i_opcion = 'C'
+        BEGIN
+            IF OBJECT_ID(N'dbo.sp_catalogosEtl') IS NULL
+                THROW 50112, N'sp_captaciones C: falta ejecutar 40_catalogos_definitivas.sql.', 1;
+
+            SELECT cod_prov AS cod_pro, cod_cant AS cod_can, name_final_prov AS nom_pro, name_final_canton AS nom_can,
+                   shp_pro AS mapa_pro, shp_can AS mapa_can, COUNT(*) AS Filas
+            INTO #geo
+            FROM dbo.TmpCaptaciones
+            GROUP BY cod_prov, cod_cant, name_final_prov, name_final_canton, shp_pro, shp_can;
+
+            SELECT tipo_deposito AS Nombre, COUNT(*) AS Filas
+            INTO #tipo
+            FROM dbo.TmpCaptaciones
+            GROUP BY tipo_deposito;
+
+            EXEC dbo.sp_catalogosEtl @i_proceso = @proceso, @i_loteCarga = @i_loteCarga;
             RETURN;
         END
 
@@ -223,7 +248,7 @@ BEGIN
             RETURN;
         END
 
-        SET @msg = CONCAT(N'sp_captaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R).');
+        SET @msg = CONCAT(N'sp_captaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R, C).');
         THROW 50111, @msg, 1;
     END TRY
     BEGIN CATCH

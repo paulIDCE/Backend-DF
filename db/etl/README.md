@@ -22,7 +22,8 @@ Cinco ETL llevan los `.rds` del pipeline en R a la base. Cada uno tiene dos piez
 | `10_colocaciones_tmp.sql` | Fase 1: crea `TmpColocaciones` y `sp_colocaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
 | `20_captaciones_tmp.sql` | Fase 2: crea `TmpCaptaciones` y `sp_captaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
 | `30_basesis_tmp.sql` | Fase 2: crea `TmpBaseSis`, `TmpBaseSisEntidad` y `sp_baseSis` (opciones `T`, `V`, `BD`, `R`; `V` compara contra `B11`) y da los permisos al rol |
-| `99_rollback.sql` | Borra los objetos de los ETL (fase 2: `sp_baseSis`, `TmpBaseSis`, `TmpBaseSisEntidad`, `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
+| `40_catalogos_definitivas.sql` | Fase 3: crea `Provincia`, `Canton`, `TipoCredito`, `TipoDeposito`, `CorreccionGeografica` (con sus reglas), `fnGeoCorregido`, las definitivas `colocaciones` y `captaciones`, y `sp_catalogosEtl`, que usa la opción `C`. Va después de `10` y `20` |
+| `99_rollback.sql` | Borra los objetos de los ETL (fase 3: definitivas, catálogos, correcciones y `sp_catalogosEtl`; fase 2: `sp_baseSis`, `TmpBaseSis`, `TmpBaseSisEntidad`, `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
 | `localdb/` | Pruebas con una base vacía de LocalDB (nunca en el servidor) |
 
 En R (`tools/etl/r/`):
@@ -114,6 +115,27 @@ Rscript tools/etl/r/etl_baseSis.R --desde=2026-01  # desde un mes
 
 **Resultado en el servidor (2026‑12‑21, lote `81778F8E-DDE4-4C0A-A825-00F360B2B91F`):** las mismas filas, 112 s, cuadre OK, 0 errores y 316 avisos. Contra `B11` en 2026‑07 y 2026‑08: 476 452 cuentas comparadas y **0 distintas**; 13 entidades están solo en el `.rds` (por ejemplo COAC. 26 de Julio, 239 cuentas con saldo) y 16 solo en `B11`. 2026‑09 es `MES_NUEVO` con 324 entidades. Además: 37 cuentas con saldo que no están en `dbo.Cuenta`, 188 cuentas de `dbo.Cuenta` con saldo que `B11` no guarda, 2 RUC sin `Ifi` (por ejemplo COAC. Prodvision) y 57 combinaciones de segmento inválidas.
 
+## Fase 3 en el servidor: catálogos y tablas definitivas
+
+1. Con un usuario administrador, en este orden (`10` y `20` traen la opción `C`; `40` crea lo que esta usa):
+
+   ```bash
+   sqlcmd -S 192.168.1.5 -d idce_bco_coop -U <admin> -P <clave> -b -I -f 65001 -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/40_catalogos_definitivas.sql
+   ```
+
+2. Con las `Tmp` cargadas (colocaciones con `--hasta=2026-07`, para no arrastrar el 2026‑08 incompleto):
+
+   ```sql
+   EXEC dbo.sp_colocaciones @i_opcion = 'C';
+   EXEC dbo.sp_captaciones  @i_opcion = 'C';
+   ```
+
+   Cada una devuelve una fila por catálogo (`Provincia`, `Canton`, `TipoCredito` o `TipoDeposito`) con filas leídas, insertadas, actualizadas y rechazadas, y deja esas mismas filas en `BitacoraCargaData`. Se puede repetir: la segunda vez no inserta nada.
+
+**Qué hace `C`:** agrupa la `Tmp` por provincia, cantón, nombres y mapas; corrige los códigos con `dbo.CorreccionGeografica` (`1402` "1302 - BOLÍVAR" → `1302`, La Concordia `08` → `23`, provincia `99` sin cantón → `9901`); quita el prefijo "NN - " y los espacios no separables de los nombres; elige el nombre y el mapa mayoritarios; e inserta solo lo que falta (o completa un `CodigoMapa` vacío de una fila `Origen = 'RDS'`). Las filas con códigos que no se pueden validar se rechazan y el estado queda `COMPLETADO_CON_OBSERVACIONES`. Para añadir una corrección basta una fila en `CorreccionGeografica`.
+
+**Resultado en LocalDB (2026‑12‑21):** colocaciones deja 25 provincias, 222 cantones y 7 tipos de crédito, sin rechazos; captaciones añade 5 tipos de depósito y ningún cantón nuevo. Las definitivas `colocaciones` y `captaciones` quedan vacías hasta la fase 4 (opción `M`).
+
 ## Volver atrás
 
 ```bash
@@ -125,17 +147,17 @@ Borra el historial de observaciones y de la bitácora. El rol `etl_carga` se con
 ## Pruebas en LocalDB
 
 ```bash
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/localdb/01_pruebas_fase0.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/localdb/01_pruebas_fase0.sql
 $env:ETL_RENVIRON='ninguno'; $env:ETL_SQL_SERVER='(localdb)\MSSQLLocalDB'; $env:ETL_RDS_DIR='<carpeta de los .rds>'
 Rscript tools/etl/r/etl_colocaciones.R    # sale con código 1 por el MES_INCOMPLETO de 2026-08
 Rscript tools/etl/r/etl_captaciones.R     # ídem
 Rscript tools/etl/r/etl_baseSis.R         # unos 6 minutos (1,9 millones de filas)
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/05_pruebas_fase3_catalogos.sql -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
 Rscript tools/etl/r/pruebas_comun.R
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/99_rollback.sql -i db/etl/99_rollback.sql
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -i db/fase3/localdb/99_borrar.sql
 ```
 
-**Resultado al 2026‑12‑17:** fase 0, 11 de 11 pruebas SQL (con los scripts aplicados dos veces); fase 1, 12 de 12 tras la carga real del `.rds`; fase 2 (captaciones), 7 de 7; 20 de 20 de `comun.R`. Al 2026‑12‑21: fase 2 (base_sis cuentas), 7 de 7 tras la carga real de los últimos 3 meses. La vuelta atrás, ejecutada dos veces, deja la base sin los objetos.
+**Resultado al 2026‑12‑17:** fase 0, 11 de 11 pruebas SQL (con los scripts aplicados dos veces); fase 1, 12 de 12 tras la carga real del `.rds`; fase 2 (captaciones), 7 de 7; 20 de 20 de `comun.R`. Al 2026‑12‑21: fase 2 (base_sis cuentas), 7 de 7 tras la carga real de los últimos 3 meses; fase 3 (catálogos), 10 de 10, ejecutada antes que las demás en la misma conexión (cada prueba borra al empezar las `#` de la anterior y la 05 deja los catálogos como los encontró). La vuelta atrás, ejecutada dos veces, deja la base sin los objetos.
 
 **Qué cubre:** valores por defecto y restricciones de las dos tablas; el rol escribe observaciones pero no las borra ni escribe la bitácora; `fecha_a_fechaid` igual a `dbo.fn_fechaid`; RUC con el 0 inicial; tildes; ceros guardados y NA como NULL; escritura por mes; `observar()` no tapa el error original; `ejecutar_sp()` y `escribir_tmp()` rechazan nombres fuera de `sp_*` y `Tmp*`; `conectar()` rechaza `sa`.

@@ -1,6 +1,10 @@
 /* =====================================================================================
    ETL RStudio · 99 — Volver atrás los objetos de los ETL de los .rds
 
+   Fase 3: borra dbo.colocaciones y dbo.captaciones (con sus datos), dbo.sp_catalogosEtl,
+   dbo.fnGeoCorregido, dbo.CorreccionGeografica, dbo.Canton, dbo.Provincia, dbo.TipoCredito y
+   dbo.TipoDeposito. Las opciones 'C' de sp_colocaciones y sp_captaciones quedan sin efecto
+   (fallan con el error 50112) hasta volver a ejecutar 40_catalogos_definitivas.sql.
    Fase 2: borra dbo.sp_baseSis, dbo.TmpBaseSis, dbo.TmpBaseSisEntidad, dbo.sp_captaciones y
    dbo.TmpCaptaciones.
    Fase 1: borra dbo.sp_colocaciones y dbo.TmpColocaciones.
@@ -16,6 +20,18 @@ USE idce_bco_coop;
 GO
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+GO
+
+/* ---------- Fase 3 ---------- */
+DROP TABLE IF EXISTS dbo.colocaciones;
+DROP TABLE IF EXISTS dbo.captaciones;
+DROP PROCEDURE IF EXISTS dbo.sp_catalogosEtl;
+DROP FUNCTION IF EXISTS dbo.fnGeoCorregido;
+DROP TABLE IF EXISTS dbo.CorreccionGeografica;
+DROP TABLE IF EXISTS dbo.Canton;
+DROP TABLE IF EXISTS dbo.Provincia;
+DROP TABLE IF EXISTS dbo.TipoCredito;
+DROP TABLE IF EXISTS dbo.TipoDeposito;
 GO
 
 /* ---------- Fase 2 ---------- */

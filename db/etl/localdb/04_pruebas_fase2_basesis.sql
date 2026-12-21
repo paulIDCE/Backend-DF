@@ -11,6 +11,9 @@ IF SERVERPROPERTY('IsLocalDB') IS NULL OR SERVERPROPERTY('IsLocalDB') <> 1
 GO
 USE idce_bco_coop;
 GO
+-- sqlcmd ejecuta todos los -i en la misma conexión: las # del script anterior chocarían al compilar.
+DROP TABLE IF EXISTS #v, #r, #bd, #c;
+GO
 SET NOCOUNT ON;
 
 DECLARE @ok int = 0, @total int = 0, @falla bit, @lote uniqueidentifier, @prueba uniqueidentifier = NEWID();

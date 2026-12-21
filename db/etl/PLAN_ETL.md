@@ -13,7 +13,7 @@ todos:
     status: in_progress
   - id: f3-catalogos
     content: "Fase 3: tablas definitivas y catálogos (Provincia, Canton, TipoCredito, TipoDeposito, colocaciones, captaciones) + opción C"
-    status: pending
+    status: in_progress
   - id: f4-merge-geo
     content: "Fase 4: opción M de sp_colocaciones y sp_captaciones (MERGE Tmp a definitivas por mes) con registro en BitacoraCargaData"
     status: pending
@@ -263,10 +263,21 @@ Cambio frente al plan: `TmpBaseSis` guarda solo `FechaID`, `RUC`, `cuenta` y `Sa
 - Opción `'C'` en `sp_colocaciones` y `sp_captaciones`: `MERGE` de los catálogos a partir de la `Tmp`.
 - Decisión: cómo se resuelven los cantones con varios nombres y los códigos de mapa repetidos (tabla de corrección o arreglo en el R de origen).
 
+**Estado al 2026‑12‑21:** construida en `db/etl/40_catalogos_definitivas.sql` y probada en LocalDB (10 de 10 en `localdb/05_pruebas_fase3_catalogos.sql`); falta aplicarla en el servidor.
+
+Decisiones tomadas:
+
+- **Catálogo geográfico propio.** No se reutiliza `idce_sso_multitenant`: está desactualizado (La Concordia como `0808`), usa claves sustitutas, mezcla países y crearía una dependencia entre bases. Las claves son los códigos DPA (`char(2)` y `char(4)`).
+- **Las Golondrinas** (provincia 99 y cantón `NA` en el `.rds`) va a la provincia `99` "Zonas no delimitadas" y al cantón `9901`, sembrados con `Origen = 'PROPIO'`.
+- **Correcciones en `dbo.CorreccionGeografica`**, aplicadas con `dbo.fnGeoCorregido` (una regla con nombre gana a una sin nombre; una del proceso gana a una general): `1402` llamado "1302 - BOLÍVAR" → `1302`; La Concordia `2302` con provincia `08` → `23`; provincia `99` sin cantón → `9901`. El nombre y el mapa de cada código son los mayoritarios, prefiriendo las filas sin corregir.
+- Los nombres del `.rds` traen espacios no separables (`NCHAR(160)`) en 6 provincias (El Oro, Los Ríos, Morona Santiago…) y el prefijo "NN - " en algunos cantones: `C` los limpia.
+- `C` solo inserta lo que falta (y completa `CodigoMapa` vacío en filas `Origen = 'RDS'`); nunca cambia ni borra. Las filas con códigos que no se pueden validar (por ejemplo cantón `#N/D`) se rechazan y el estado queda `COMPLETADO_CON_OBSERVACIONES`.
+- **Para la fase 4:** los RUC que no están en `Ifi` (Caja Central Financoop `1791708040001` y CONAFIPS `1768168480001`) se rechazan y se cuentan en la bitácora.
+
 ## Fase 4: MERGE de colocaciones y captaciones
 
 - Opción `'M'` según el patrón descrito arriba: cruce con `Ifi`, `Canton` y el tipo; suma de duplicados; `MERGE` por la clave del mes; `DELETE` limitado a los meses de la carga; resultado en `BitacoraCargaData`.
-- Los RUC que no están en `Ifi` se insertan (con `TipoEntidad` derivado de `Tamanio`, igual que `sp_etl_bce`) o se rechazan, según la decisión pendiente.
+- Los RUC que no están en `Ifi` se rechazan y se cuentan en `FilasRechazadas` (decidido en la fase 3).
 - **Criterio de salida:** los totales por mes y por tipo cuadran con el `.rds` y con la `Tmp`; la comparación con los cuadros GEO01 y GEO03 de los JSON queda documentada.
 
 ## Fase 5: MERGE de base_sis (cuentas e indicadores)
@@ -294,7 +305,5 @@ Cambio frente al plan: `TmpBaseSis` guarda solo `FechaID`, `RUC`, `cuenta` y `Sa
 ## Decisiones pendientes
 
 - **Fase 1:** confirmar que los duplicados se suman (no se descartan).
-- **Fase 3:** si existe un catálogo geográfico oficial en el servidor; cómo se corrigen los cantones con varios nombres.
-- **Fase 4:** si los RUC que faltan en `Ifi` se insertan o se rechazan.
 - **Fase 5:** si va antes `IfiPeriodo` y qué regla de segmento se usa; si se cargan las 10 cuentas resumen de los grupos 6 y 7; qué indicadores se aprueban.
 - **Fase 6:** qué hacer con las diferencias de definición (CO1 por `Tamaño` frente al segmento SEPS; Sis sin unos 670 MUSD). Crear `base_sector` solo si hay indicadores que la BD no reproduce.

@@ -6,13 +6,17 @@
    `FechaID` lo calcula R igual que dbo.fn_fechaid(EOMONTH(fecha)). Los textos se guardan tal cual
    (también 'NA', '#N/D', '99'): la validación los marca y la etapa B decide.
 
-   dbo.sp_colocaciones, opciones de la etapa A (la etapa B agregará 'C' y 'M'):
+   dbo.sp_colocaciones, opciones de la etapa A (la etapa B agregará 'M'):
      'T'   vacía TmpColocaciones.
      'V'   valida y escribe en ObservacionesCargaTmp (Origen 'SQL'); requiere @i_loteCarga.
            Devuelve el resumen por severidad y tipo. MES_INCOMPLETO es ERROR cuando un sector que
            estaba el mes anterior no trae ninguna entidad (el MERGE de la etapa B lo borraría).
      'BD'  filas con la clave (FechaID, cod_can, RUC, name_credito) repetida, para revisarlas.
      'R'   cuadre por mes: filas y sumas de VENCER, DEVENGA, VENCIDA y TOTAL.
+   Etapa B (fase 3):
+     'C'   llena Provincia, Canton y TipoCredito con lo que falta, desde toda la Tmp y aplicando
+           CorreccionGeografica (dbo.sp_catalogosEtl, en 40_catalogos_definitivas.sql). Deja una
+           fila por catálogo en BitacoraCargaData.
    @i_fechaid limita 'V', 'BD' y 'R' a un mes (NULL = todos). @i_archivoOrigen, @i_fechaArchivo y
    @i_hashArchivo identifican el .rds en las observaciones que escribe el procedimiento.
 
@@ -82,6 +86,27 @@ BEGIN
         IF @i_opcion = 'T'
         BEGIN
             TRUNCATE TABLE dbo.TmpColocaciones;
+            RETURN;
+        END
+
+        /* ---------- C: catálogos (etapa B) ---------- */
+        IF @i_opcion = 'C'
+        BEGIN
+            IF OBJECT_ID(N'dbo.sp_catalogosEtl') IS NULL
+                THROW 50112, N'sp_colocaciones C: falta ejecutar 40_catalogos_definitivas.sql.', 1;
+
+            SELECT cod_pro, cod_can, name_pro AS nom_pro, name_cant AS nom_can, hc_prov AS mapa_pro, hc_cant AS mapa_can,
+                   COUNT(*) AS Filas
+            INTO #geo
+            FROM dbo.TmpColocaciones
+            GROUP BY cod_pro, cod_can, name_pro, name_cant, hc_prov, hc_cant;
+
+            SELECT name_credito AS Nombre, COUNT(*) AS Filas
+            INTO #tipo
+            FROM dbo.TmpColocaciones
+            GROUP BY name_credito;
+
+            EXEC dbo.sp_catalogosEtl @i_proceso = @proceso, @i_loteCarga = @i_loteCarga;
             RETURN;
         END
 
@@ -232,7 +257,7 @@ BEGIN
             RETURN;
         END
 
-        SET @msg = CONCAT(N'sp_colocaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R).');
+        SET @msg = CONCAT(N'sp_colocaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R, C).');
         THROW 50111, @msg, 1;
     END TRY
     BEGIN CATCH
