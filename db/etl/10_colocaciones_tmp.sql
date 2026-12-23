@@ -6,7 +6,7 @@
    `FechaID` lo calcula R igual que dbo.fn_fechaid(EOMONTH(fecha)). Los textos se guardan tal cual
    (también 'NA', '#N/D', '99'): la validación los marca y la etapa B decide.
 
-   dbo.sp_colocaciones, opciones de la etapa A (la etapa B agregará 'M'):
+   dbo.sp_colocaciones, opciones de la etapa A:
      'T'   vacía TmpColocaciones.
      'V'   valida y escribe en ObservacionesCargaTmp (Origen 'SQL'); requiere @i_loteCarga.
            Devuelve el resumen por severidad y tipo. MES_INCOMPLETO es ERROR cuando un sector que
@@ -17,7 +17,15 @@
      'C'   llena Provincia, Canton y TipoCredito con lo que falta, desde toda la Tmp y aplicando
            CorreccionGeografica (dbo.sp_catalogosEtl, en 40_catalogos_definitivas.sql). Deja una
            fila por catálogo en BitacoraCargaData.
-   @i_fechaid limita 'V', 'BD' y 'R' a un mes (NULL = todos). @i_archivoOrigen, @i_fechaArchivo y
+   Etapa B (fase 4):
+     'M'   MERGE de la Tmp a dbo.colocaciones, por la clave (FechaID, IFIID, CantonID, TipoCreditoID).
+           La Tmp es del último lote del proceso; si @i_loteCarga viene, debe ser ese. No se ejecuta
+           si el lote no terminó (sin RESUMEN_CARGA) o tiene observaciones ERROR en los meses a
+           cargar. Corrige el cantón con fnGeoCorregido; las filas sin Ifi, Canton o TipoCredito se
+           rechazan (no se insertan con NULL) y las claves repetidas se suman. Borra solo dentro de
+           los meses de la carga. Deja una fila en BitacoraCargaData y la devuelve; TotalOrigen es
+           la suma de TOTAL en la Tmp (con las rechazadas) y TotalDestino la de colocaciones.
+   @i_fechaid limita 'V', 'BD', 'R' y 'M' a un mes (NULL = todos). @i_archivoOrigen, @i_fechaArchivo y
    @i_hashArchivo identifican el .rds en las observaciones que escribe el procedimiento.
 
    WITH EXECUTE AS OWNER porque TRUNCATE no se cubre con el encadenamiento de propiedad; el
@@ -107,6 +115,131 @@ BEGIN
             GROUP BY name_credito;
 
             EXEC dbo.sp_catalogosEtl @i_proceso = @proceso, @i_loteCarga = @i_loteCarga;
+            RETURN;
+        END
+
+        /* ---------- M: MERGE a dbo.colocaciones (etapa B) ---------- */
+        IF @i_opcion = 'M'
+        BEGIN
+            IF OBJECT_ID(N'dbo.colocaciones') IS NULL
+                THROW 50113, N'sp_colocaciones M: falta ejecutar 40_catalogos_definitivas.sql.', 1;
+
+            DECLARE @lote uniqueidentifier, @bitacora int, @desde int, @hasta int, @leidas int, @rechazadas int,
+                    @avisos int, @totalOrigen decimal(38, 4), @totalDestino decimal(38, 4);
+            DECLARE @acciones TABLE (Accion nvarchar(10) NOT NULL);
+
+            -- 'T' vacía la Tmp en cada carga: lo que tiene es del último lote del proceso.
+            SELECT TOP (1) @lote = LoteCarga FROM dbo.ObservacionesCargaTmp
+            WHERE Proceso = @proceso ORDER BY FechaRegistro DESC, ObservacionID DESC;
+
+            INSERT INTO dbo.BitacoraCargaData (LoteCarga, Proceso, TablaDestino, Usuario) VALUES (@lote, @proceso, N'colocaciones', @usuario);
+            SET @bitacora = SCOPE_IDENTITY();
+
+            BEGIN TRY
+                IF @lote IS NULL
+                    THROW 50114, N'sp_colocaciones M: no hay ningún lote de la etapa A; ejecutar etl_colocaciones.R.', 1;
+                IF @i_loteCarga IS NOT NULL AND @i_loteCarga <> @lote
+                BEGIN
+                    SET @msg = CONCAT(N'sp_colocaciones M: la Tmp tiene el lote ', @lote, N', no el ', @i_loteCarga, N'.');
+                    THROW 50115, @msg, 1;
+                END
+                IF NOT EXISTS (SELECT 1 FROM dbo.ObservacionesCargaTmp WHERE LoteCarga = @lote AND Tipo = 'RESUMEN_CARGA')
+                    THROW 50116, N'sp_colocaciones M: el último lote no terminó (no tiene RESUMEN_CARGA); repetir la etapa A.', 1;
+
+                SELECT DISTINCT FechaID INTO #meses
+                FROM dbo.TmpColocaciones WHERE FechaID IS NOT NULL AND (@i_fechaid IS NULL OR FechaID = @i_fechaid);
+                IF NOT EXISTS (SELECT 1 FROM #meses)
+                    THROW 50117, N'sp_colocaciones M: la Tmp no tiene filas en el mes pedido.', 1;
+                SELECT @desde = MIN(FechaID), @hasta = MAX(FechaID) FROM #meses;
+
+                -- Regla entre etapas. RESUMEN_CARGA es ERROR si hubo algún ERROR: no cuenta por sí mismo,
+                -- para poder cargar los meses sanos con @i_fechaid.
+                IF EXISTS (SELECT 1 FROM dbo.ObservacionesCargaTmp AS o
+                           WHERE o.LoteCarga = @lote AND o.Severidad = 'ERROR' AND o.Tipo <> 'RESUMEN_CARGA'
+                             AND (o.FechaID IS NULL OR o.FechaID IN (SELECT FechaID FROM #meses)))
+                BEGIN
+                    SELECT @msg = LEFT(CONCAT(N'sp_colocaciones M: el lote tiene observaciones ERROR en los meses a cargar: ',
+                                              STRING_AGG(CAST(CONCAT(o.Tipo, N' ', o.FechaID) AS nvarchar(max)), N', ')), 2000)
+                    FROM (SELECT DISTINCT Tipo, FechaID FROM dbo.ObservacionesCargaTmp
+                          WHERE LoteCarga = @lote AND Severidad = 'ERROR' AND Tipo <> 'RESUMEN_CARGA'
+                            AND (FechaID IS NULL OR FechaID IN (SELECT FechaID FROM #meses))) AS o;
+                    THROW 50118, @msg, 1;
+                END
+                SELECT @avisos = COUNT(*) FROM dbo.ObservacionesCargaTmp
+                WHERE LoteCarga = @lote AND Severidad = 'AVISO' AND (FechaID IS NULL OR FechaID IN (SELECT FechaID FROM #meses));
+
+                SELECT DISTINCT cod_pro, cod_can, name_cant INTO #geoTmp
+                FROM dbo.TmpColocaciones WHERE FechaID IN (SELECT FechaID FROM #meses);
+                SELECT g.cod_pro, g.cod_can, g.name_cant, c.CantonID
+                INTO #geoId
+                FROM #geoTmp AS g
+                CROSS APPLY dbo.fnGeoCorregido(@proceso, g.cod_pro, g.cod_can, g.name_cant) AS f
+                LEFT JOIN dbo.Canton AS c ON c.CantonID = f.CantonID AND c.ProvinciaID = f.ProvinciaID;
+
+                -- Las filas sin entidad, cantón o tipo en los catálogos no entran: se cuentan como rechazadas.
+                SELECT t.FechaID, i.IFIID, g.CantonID, tc.TipoCreditoID, t.VENCER, t.DEVENGA, t.VENCIDA, t.TOTAL,
+                       CASE WHEN i.IFIID IS NULL OR g.CantonID IS NULL OR tc.TipoCreditoID IS NULL
+                                 OR t.VENCER IS NULL OR t.DEVENGA IS NULL OR t.VENCIDA IS NULL OR t.TOTAL IS NULL
+                            THEN 1 ELSE 0 END AS Rechazada
+                INTO #m
+                FROM dbo.TmpColocaciones AS t
+                LEFT JOIN #geoId AS g ON g.cod_pro = t.cod_pro AND g.cod_can = t.cod_can
+                                     AND (g.name_cant = t.name_cant OR (g.name_cant IS NULL AND t.name_cant IS NULL))
+                LEFT JOIN dbo.Ifi AS i ON i.Ruc = t.RUC
+                LEFT JOIN dbo.TipoCredito AS tc ON tc.Nombre = LTRIM(RTRIM(t.name_credito))
+                WHERE t.FechaID IN (SELECT FechaID FROM #meses);
+
+                SELECT @leidas = COUNT(*), @rechazadas = ISNULL(SUM(Rechazada), 0), @totalOrigen = SUM(TOTAL) FROM #m;
+
+                -- Las claves repetidas (y las que coinciden tras corregir el cantón) se suman.
+                SELECT FechaID, IFIID, CantonID, TipoCreditoID,
+                       SUM(VENCER) AS PorVencer, SUM(DEVENGA) AS Devenga, SUM(VENCIDA) AS Vencida, SUM(TOTAL) AS Total
+                INTO #src
+                FROM #m WHERE Rechazada = 0
+                GROUP BY FechaID, IFIID, CantonID, TipoCreditoID;
+
+                BEGIN TRANSACTION;
+
+                -- El destino se limita a los meses de la carga: los demás nunca se borran.
+                WITH d AS (SELECT * FROM dbo.colocaciones WHERE FechaID IN (SELECT FechaID FROM #meses))
+                MERGE d
+                USING #src AS s
+                   ON d.FechaID = s.FechaID AND d.IFIID = s.IFIID AND d.CantonID = s.CantonID AND d.TipoCreditoID = s.TipoCreditoID
+                WHEN MATCHED AND EXISTS (SELECT s.PorVencer, s.Devenga, s.Vencida, s.Total
+                                         EXCEPT SELECT d.PorVencer, d.Devenga, d.Vencida, d.Total) THEN
+                    UPDATE SET PorVencer = s.PorVencer, Devenga = s.Devenga, Vencida = s.Vencida, Total = s.Total
+                WHEN NOT MATCHED BY TARGET THEN
+                    INSERT (FechaID, IFIID, CantonID, TipoCreditoID, PorVencer, Devenga, Vencida, Total)
+                    VALUES (s.FechaID, s.IFIID, s.CantonID, s.TipoCreditoID, s.PorVencer, s.Devenga, s.Vencida, s.Total)
+                WHEN NOT MATCHED BY SOURCE THEN DELETE
+                OUTPUT $action INTO @acciones (Accion);
+
+                COMMIT;
+
+                SELECT @totalDestino = SUM(Total) FROM dbo.colocaciones WHERE FechaID IN (SELECT FechaID FROM #meses);
+
+                UPDATE dbo.BitacoraCargaData
+                SET DesdeFechaID = @desde, HastaFechaID = @hasta, FilasLeidas = @leidas, FilasRechazadas = @rechazadas,
+                    FilasInsertadas   = (SELECT COUNT(*) FROM @acciones WHERE Accion = N'INSERT'),
+                    FilasActualizadas = (SELECT COUNT(*) FROM @acciones WHERE Accion = N'UPDATE'),
+                    FilasEliminadas   = (SELECT COUNT(*) FROM @acciones WHERE Accion = N'DELETE'),
+                    TotalOrigen = @totalOrigen, TotalDestino = @totalDestino,
+                    Estado = CASE WHEN @rechazadas > 0 OR @avisos > 0 THEN 'COMPLETADO_CON_OBSERVACIONES' ELSE 'COMPLETADO' END,
+                    FechaFin = SYSDATETIME()
+                WHERE BitacoraID = @bitacora;
+            END TRY
+            BEGIN CATCH
+                IF @@TRANCOUNT > 0 ROLLBACK;
+                UPDATE dbo.BitacoraCargaData
+                SET DesdeFechaID = @desde, HastaFechaID = @hasta, Estado = 'ERROR', MensajeError = ERROR_MESSAGE(),
+                    NumeroError = ERROR_NUMBER(), LineaError = ERROR_LINE(), ProcedimientoError = ERROR_PROCEDURE(), FechaFin = SYSDATETIME()
+                WHERE BitacoraID = @bitacora;
+                THROW;
+            END CATCH
+
+            SELECT TablaDestino, Estado, LoteCarga, DesdeFechaID, HastaFechaID, FilasLeidas, FilasInsertadas, FilasActualizadas,
+                   FilasEliminadas, FilasRechazadas, TotalOrigen, TotalDestino
+            FROM dbo.BitacoraCargaData WHERE BitacoraID = @bitacora;
             RETURN;
         END
 
@@ -257,12 +390,13 @@ BEGIN
             RETURN;
         END
 
-        SET @msg = CONCAT(N'sp_colocaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R, C).');
+        SET @msg = CONCAT(N'sp_colocaciones: opción no válida ''', @i_opcion, N''' (T, V, BD, R, C, M).');
         THROW 50111, @msg, 1;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0 ROLLBACK;
-        IF @i_loteCarga IS NOT NULL
+        -- Los errores de la etapa B ('C', 'M') ya quedaron en BitacoraCargaData.
+        IF @i_loteCarga IS NOT NULL AND @i_opcion NOT IN ('C', 'M')
             INSERT INTO dbo.ObservacionesCargaTmp (LoteCarga, Proceso, ArchivoOrigen, FechaArchivo, HashArchivo, FechaID, Origen, Tipo, Severidad, Detalle, Accion, Usuario)
             VALUES (@i_loteCarga, @proceso, @i_archivoOrigen, @i_fechaArchivo, @i_hashArchivo, @i_fechaid, 'SQL', 'ERROR_VALIDACION', 'ERROR',
                     LEFT(CONCAT(N'sp_colocaciones ', @i_opcion, N': ', ERROR_MESSAGE(), N' (línea ', ERROR_LINE(), N')'), 1000),

@@ -16,7 +16,7 @@ todos:
     status: in_progress
   - id: f4-merge-geo
     content: "Fase 4: opción M de sp_colocaciones y sp_captaciones (MERGE Tmp a definitivas por mes) con registro en BitacoraCargaData"
-    status: pending
+    status: in_progress
   - id: f5-merge-sis
     content: "Fase 5: decidir IfiPeriodo/segmento; opción M de sp_baseSis (Ifi, IfiPeriodo, B11) y sp_baseSisIndicadores (IndicadorFin, IndicadorData)"
     status: pending
@@ -279,6 +279,13 @@ Decisiones tomadas:
 - Opción `'M'` según el patrón descrito arriba: cruce con `Ifi`, `Canton` y el tipo; suma de duplicados; `MERGE` por la clave del mes; `DELETE` limitado a los meses de la carga; resultado en `BitacoraCargaData`.
 - Los RUC que no están en `Ifi` se rechazan y se cuentan en `FilasRechazadas` (decidido en la fase 3).
 - **Criterio de salida:** los totales por mes y por tipo cuadran con el `.rds` y con la `Tmp`; la comparación con los cuadros GEO01 y GEO03 de los JSON queda documentada.
+
+**Estado al 2026‑12‑23:** opción `'M'` en `10_colocaciones_tmp.sql` y `20_captaciones_tmp.sql`, probada en LocalDB con las `Tmp` cargadas hasta 2026‑07 (532 789 filas de colocaciones, 271 525 de captaciones): 12 de 12 en `localdb/06_pruebas_fase4_merge.sql`. Falta aplicarla en el servidor y la comparación con GEO01 y GEO03.
+
+- `'M'` toma el último lote del proceso (el que llenó la `Tmp`); si recibe `@i_loteCarga`, debe ser ese. Se detiene si el lote no tiene `RESUMEN_CARGA` (carga cortada) o tiene observaciones `ERROR` en los meses a cargar; `RESUMEN_CARGA` no cuenta por sí mismo, para poder cargar los meses sanos con `@i_fechaid`.
+- `TotalOrigen` es la suma de la `Tmp` (con las rechazadas) y `TotalDestino` la de la definitiva: la diferencia es lo rechazado.
+- Los errores de `'C'` y `'M'` quedan solo en `BitacoraCargaData`; ya no escriben `ERROR_VALIDACION` en `ObservacionesCargaTmp`, que bloquearía el lote.
+- En el servidor, colocaciones se vuelve a cargar con `--hasta=2026-07` antes de `'C'` y `'M'`: la carga del 2026‑12‑17 tiene el 2026‑08 incompleto y es anterior a la validación `MES_INCOMPLETO`.
 
 ## Fase 5: MERGE de base_sis (cuentas e indicadores)
 

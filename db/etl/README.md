@@ -136,6 +136,22 @@ Rscript tools/etl/r/etl_baseSis.R --desde=2026-01  # desde un mes
 
 **Resultado en LocalDB (2026‑12‑21):** colocaciones deja 25 provincias, 222 cantones y 7 tipos de crédito, sin rechazos; captaciones añade 5 tipos de depósito y ningún cantón nuevo. Las definitivas `colocaciones` y `captaciones` quedan vacías hasta la fase 4 (opción `M`).
 
+## Fase 4 en el servidor: MERGE a las definitivas
+
+Después de la fase 3 (con `10` y `20` ya aplicados de nuevo, que traen la opción `M`) y de `C`:
+
+```sql
+EXEC dbo.sp_colocaciones @i_opcion = 'M';                       -- todos los meses de la Tmp
+EXEC dbo.sp_captaciones  @i_opcion = 'M';
+EXEC dbo.sp_colocaciones @i_opcion = 'M', @i_fechaid = <mes>;   -- un solo mes
+```
+
+Cada una devuelve su fila de `BitacoraCargaData`: meses, filas leídas, insertadas, actualizadas, eliminadas y rechazadas, y `TotalOrigen` (la `Tmp`, con las rechazadas) frente a `TotalDestino` (la definitiva). Se puede repetir: la segunda vez no cambia nada.
+
+**Qué hace `M`:** toma el último lote del proceso y no corre si ese lote no terminó o tiene observaciones `ERROR` en los meses a cargar (error 50118; con `@i_fechaid` se cargan los meses sanos). Cruza con `Ifi` por RUC, con `Canton` tras `fnGeoCorregido` y con el tipo por nombre; las filas sin alguno de ellos se rechazan (por ejemplo Financoop y CONAFIPS, que no están en `Ifi`). Suma las claves repetidas y hace el `MERGE` solo dentro de los meses de la carga: los meses que no vienen nunca se borran.
+
+**Resultado en LocalDB (2026‑12‑23), hasta 2026‑07:** 12 de 12 pruebas: cuadre por mes y tipo en todas las medidas, correcciones de cantón, repetición sin cambios, actualizaciones y borrados acotados al mes, bloqueo por `ERROR`, lote equivocado o cortado, y permisos del rol.
+
 ## Volver atrás
 
 ```bash
@@ -149,10 +165,10 @@ Borra el historial de observaciones y de la bitácora. El rol `etl_carga` se con
 ```bash
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/localdb/01_pruebas_fase0.sql
 $env:ETL_RENVIRON='ninguno'; $env:ETL_SQL_SERVER='(localdb)\MSSQLLocalDB'; $env:ETL_RDS_DIR='<carpeta de los .rds>'
-Rscript tools/etl/r/etl_colocaciones.R    # sale con código 1 por el MES_INCOMPLETO de 2026-08
-Rscript tools/etl/r/etl_captaciones.R     # ídem
+Rscript tools/etl/r/etl_colocaciones.R --hasta=2026-07   # sin el 2026-08 incompleto (ERROR), que detendría la 06
+Rscript tools/etl/r/etl_captaciones.R  --hasta=2026-07
 Rscript tools/etl/r/etl_baseSis.R         # unos 6 minutos (1,9 millones de filas)
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/05_pruebas_fase3_catalogos.sql -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/05_pruebas_fase3_catalogos.sql -i db/etl/localdb/06_pruebas_fase4_merge.sql -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
 Rscript tools/etl/r/pruebas_comun.R
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/99_rollback.sql -i db/etl/99_rollback.sql
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -i db/fase3/localdb/99_borrar.sql
