@@ -150,6 +150,8 @@ Cada una devuelve su fila de `BitacoraCargaData`: meses, filas leídas, insertad
 
 **Qué hace `M`:** toma el último lote del proceso y no corre si ese lote no terminó o tiene observaciones `ERROR` en los meses a cargar (error 50118; con `@i_fechaid` se cargan los meses sanos). Cruza con `Ifi` por RUC, con `Canton` tras `fnGeoCorregido` y con el tipo por nombre; las filas sin alguno de ellos se rechazan (por ejemplo Financoop y CONAFIPS, que no están en `Ifi`). Suma las claves repetidas y hace el `MERGE` solo dentro de los meses de la carga: los meses que no vienen nunca se borran.
 
+**Resultado en el servidor (2026‑12‑23), hasta 2026‑07:** `C` dejó 25 provincias, 222 cantones, 7 tipos de crédito y 5 de depósito. `M`: `colocaciones` 529 949 filas (532 789 leídas, 2 840 rechazadas de Financoop y CONAFIPS) y `captaciones` 271 457 (271 525 leídas, 68 rechazadas), ambas `COMPLETADO_CON_OBSERVACIONES` por los avisos del lote.
+
 **Resultado en LocalDB (2026‑12‑23), hasta 2026‑07:** 12 de 12 pruebas: cuadre por mes y tipo en todas las medidas, correcciones de cantón, repetición sin cambios, actualizaciones y borrados acotados al mes, bloqueo por `ERROR`, lote equivocado o cortado, y permisos del rol.
 
 ## Volver atrás
