@@ -22,6 +22,7 @@ Cinco ETL llevan los `.rds` del pipeline en R a la base. Cada uno tiene dos piez
 | `10_colocaciones_tmp.sql` | Fase 1: crea `TmpColocaciones` y `sp_colocaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
 | `20_captaciones_tmp.sql` | Fase 2: crea `TmpCaptaciones` y `sp_captaciones` (opciones `T`, `V`, `BD`, `R`) y da los permisos al rol |
 | `30_basesis_tmp.sql` | Fase 2: crea `TmpBaseSis`, `TmpBaseSisEntidad` y `sp_baseSis` (opciones `T`, `V`, `BD`, `R`; `V` compara contra `B11`) y da los permisos al rol |
+| `35_basesis_indicadores_tmp.sql` | Fase 2: crea `TmpBaseSisInventario` y `sp_baseSisIndicadores` (opciones `T` e `I`: inventario de las columnas calculadas de `base_sis` contra el catálogo) y da los permisos al rol |
 | `40_catalogos_definitivas.sql` | Fase 3: crea `Provincia`, `Canton`, `TipoCredito`, `TipoDeposito`, `CorreccionGeografica` (con sus reglas), `fnGeoCorregido`, las definitivas `colocaciones` y `captaciones`, y `sp_catalogosEtl`, que usa la opción `C`. Va después de `10` y `20` |
 | `99_rollback.sql` | Borra los objetos de los ETL (fase 3: definitivas, catálogos, correcciones y `sp_catalogosEtl`; fase 2: `sp_baseSis`, `TmpBaseSis`, `TmpBaseSisEntidad`, `sp_captaciones` y `TmpCaptaciones`; fase 1: `sp_colocaciones` y `TmpColocaciones`; fase 0: rol y tablas de registro) |
 | `localdb/` | Pruebas con una base vacía de LocalDB (nunca en el servidor) |
@@ -34,6 +35,7 @@ En R (`tools/etl/r/`):
 | `etl_colocaciones.R` | Fase 1: `colocaciones.rds` → `TmpColocaciones`, valida (`V`), cuadra contra el `.rds` (`R`) y deja el `RESUMEN_CARGA` |
 | `etl_captaciones.R` | Fase 2: lo mismo con `captaciones.rds` → `TmpCaptaciones` (`Tamaño` llega como `Tamano`) |
 | `etl_baseSis.R` | Fase 2: `base_sis.rds` (ancho) → cuentas `@<código>` en largo a `TmpBaseSis` y datos de la entidad a `TmpBaseSisEntidad`; sin `--desde`, los últimos 3 meses |
+| `inventario_baseSisIndicadores.R` | Fase 2: perfila las columnas calculadas de `base_sis.rds` (las que no son cuentas `@<código>` ni datos de la entidad), las clasifica con `sp_baseSisIndicadores 'I'` y deja el resultado en `db/etl/inventario/basesis_indicadores.csv`. Solo lectura |
 | `probar_conexion.R` | Comprueba la conexión, que el usuario no sea `sysadmin`, los permisos y `ETL_RDS_DIR` (solo lectura) |
 | `pruebas_comun.R` | Pruebas de `comun.R` contra LocalDB |
 | `.Renviron.example` | Variables de entorno de la conexión; copiar como `tools/etl/r/.Renviron` (está en `.gitignore`) |
@@ -115,6 +117,30 @@ Rscript tools/etl/r/etl_baseSis.R --desde=2026-01  # desde un mes
 
 **Resultado en el servidor (2026‑12‑21, lote `81778F8E-DDE4-4C0A-A825-00F360B2B91F`):** las mismas filas, 112 s, cuadre OK, 0 errores y 316 avisos. Contra `B11` en 2026‑07 y 2026‑08: 476 452 cuentas comparadas y **0 distintas**; 13 entidades están solo en el `.rds` (por ejemplo COAC. 26 de Julio, 239 cuentas con saldo) y 16 solo en `B11`. 2026‑09 es `MES_NUEVO` con 324 entidades. Además: 37 cuentas con saldo que no están en `dbo.Cuenta`, 188 cuentas de `dbo.Cuenta` con saldo que `B11` no guarda, 2 RUC sin `Ifi` (por ejemplo COAC. Prodvision) y 57 combinaciones de segmento inválidas.
 
+## Fase 2 en el servidor: inventario de los indicadores de base_sis
+
+Antes de cargar indicadores, se decide cuáles. El inventario no toca ninguna tabla de la API.
+
+1. Con un usuario administrador: `sqlcmd ... -i db/etl/35_basesis_indicadores_tmp.sql`.
+2. Con el usuario del ETL:
+
+   ```bash
+   Rscript tools/etl/r/inventario_baseSisIndicadores.R                 # desde 2024-01
+   ```
+
+   Perfila cada columna en el período y `sp_baseSisIndicadores 'I'` la clasifica contra el catálogo (`Cuadro` activo, `CuadroFila`, `CuadroFilaTermino`, `IndicadorFin`), cruzando por nombre:
+
+   | Categoría | Qué es | Qué se hace |
+   |---|---|---|
+   | `A_DESCARTAR` | texto, vacía o constante (salvo que la use una fila JSON) | nada |
+   | `B_EN_BD` | ya está en `IndicadorFin`, o sus cuadros la calculan con `SUMA`/`RATIO` o como término | nada; si está en `IndicadorFin` y una fila la toma del JSON, esa fila puede pasar a `INDICADOR` |
+   | `C_CARGAR` | la usa una fila de un cuadro activo con `Calculo = 'JSON'` | cargarla en `IndicadorFin`/`IndicadorData` |
+   | `D_PENDIENTE` | numérica con datos que ningún cuadro activo usa | decisión de negocio |
+
+   El detalle queda en `db/etl/inventario/basesis_indicadores.csv` (una fila por columna, con su perfil y los cuadros que la usan) y el resumen por categoría en `ObservacionesCargaTmp` (`INVENTARIO_INDICADORES`).
+
+**Resultado en LocalDB (2026‑12‑23), desde 2024‑01, con el catálogo vacío:** 4 756 columnas en el `.rds`, 2 749 inventariadas (10 658 filas, 33 meses, 28 s): 27 de texto, 295 constantes y 2 427 numéricas con datos (306 de ellas `@` no contables). 7 de 7 pruebas en `localdb/07_pruebas_fase2_inventario.sql`.
+
 ## Fase 3 en el servidor: catálogos y tablas definitivas
 
 1. Con un usuario administrador, en este orden (`10` y `20` traen la opción `C`; `40` crea lo que esta usa):
@@ -165,12 +191,12 @@ Borra el historial de observaciones y de la bitácora. El rol `etl_carga` se con
 ## Pruebas en LocalDB
 
 ```bash
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/localdb/01_pruebas_fase0.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/00_base_vacia.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/35_basesis_indicadores_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/00_registro_carga.sql -i db/etl/01_seguridad_etl.sql -i db/etl/10_colocaciones_tmp.sql -i db/etl/20_captaciones_tmp.sql -i db/etl/30_basesis_tmp.sql -i db/etl/35_basesis_indicadores_tmp.sql -i db/etl/40_catalogos_definitivas.sql -i db/etl/localdb/01_pruebas_fase0.sql
 $env:ETL_RENVIRON='ninguno'; $env:ETL_SQL_SERVER='(localdb)\MSSQLLocalDB'; $env:ETL_RDS_DIR='<carpeta de los .rds>'
 Rscript tools/etl/r/etl_colocaciones.R --hasta=2026-07   # sin el 2026-08 incompleto (ERROR), que detendría la 06
 Rscript tools/etl/r/etl_captaciones.R  --hasta=2026-07
 Rscript tools/etl/r/etl_baseSis.R         # unos 6 minutos (1,9 millones de filas)
-sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/05_pruebas_fase3_catalogos.sql -i db/etl/localdb/06_pruebas_fase4_merge.sql -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
+sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/localdb/05_pruebas_fase3_catalogos.sql -i db/etl/localdb/06_pruebas_fase4_merge.sql -i db/etl/localdb/07_pruebas_fase2_inventario.sql -i db/etl/localdb/02_pruebas_fase1.sql -i db/etl/localdb/03_pruebas_fase2_captaciones.sql -i db/etl/localdb/04_pruebas_fase2_basesis.sql
 Rscript tools/etl/r/pruebas_comun.R
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -b -f 65001 -i db/etl/99_rollback.sql -i db/etl/99_rollback.sql
 sqlcmd -S "(localdb)\MSSQLLocalDB" -E -I -i db/fase3/localdb/99_borrar.sql

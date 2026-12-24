@@ -5,8 +5,8 @@
    dbo.fnGeoCorregido, dbo.CorreccionGeografica, dbo.Canton, dbo.Provincia, dbo.TipoCredito y
    dbo.TipoDeposito. Las opciones 'C' de sp_colocaciones y sp_captaciones quedan sin efecto
    (fallan con el error 50112) hasta volver a ejecutar 40_catalogos_definitivas.sql.
-   Fase 2: borra dbo.sp_baseSis, dbo.TmpBaseSis, dbo.TmpBaseSisEntidad, dbo.sp_captaciones y
-   dbo.TmpCaptaciones.
+   Fase 2: borra dbo.sp_baseSisIndicadores, dbo.TmpBaseSisInventario, dbo.sp_baseSis,
+   dbo.TmpBaseSis, dbo.TmpBaseSisEntidad, dbo.sp_captaciones y dbo.TmpCaptaciones.
    Fase 1: borra dbo.sp_colocaciones y dbo.TmpColocaciones.
    Fase 0: borra el rol etl_carga (si no tiene miembros) y las tablas de registro
    ObservacionesCargaTmp y BitacoraCargaData, con todo su historial.
@@ -35,6 +35,8 @@ DROP TABLE IF EXISTS dbo.TipoDeposito;
 GO
 
 /* ---------- Fase 2 ---------- */
+DROP PROCEDURE IF EXISTS dbo.sp_baseSisIndicadores;
+DROP TABLE IF EXISTS dbo.TmpBaseSisInventario;
 DROP PROCEDURE IF EXISTS dbo.sp_baseSis;
 DROP TABLE IF EXISTS dbo.TmpBaseSis;
 DROP TABLE IF EXISTS dbo.TmpBaseSisEntidad;

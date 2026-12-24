@@ -246,7 +246,7 @@ Con el mismo patrón de la fase 1:
 |---|---|---|---|
 | Captaciones | `db/etl/20_captaciones_tmp.sql`, `tools/etl/r/etl_captaciones.R` | 273 866 filas, cuadre OK, 7 de 7 pruebas | 2026‑12‑21, lote `ED93EEA5-…`, `--hasta=2026-07`: 271 525 filas, 31 meses, cuadre OK, 0 errores, 4 avisos, 80 s |
 | Cuentas de base_sis | `db/etl/30_basesis_tmp.sql`, `tools/etl/r/etl_baseSis.R` | Últimos 3 meses (2026‑07 a 2026‑09): 1 933 308 filas en `TmpBaseSis` y 972 en `TmpBaseSisEntidad`, cuadre OK, 0 errores, 7 de 7 pruebas | 2026‑12‑21, lote `81778F8E-…`: mismas filas, cuadre OK, 0 errores, 316 avisos, 112 s. Contra `B11` en 2026‑07 y 2026‑08: 476 452 cuentas comparadas, **0 distintas**; 13 entidades solo en el `.rds` y 16 solo en `B11`. 2026‑09 es `MES_NUEVO` (324 entidades) |
-| Indicadores de base_sis | — | — | Pendiente: empezar por el inventario de las columnas calculadas |
+| Indicadores de base_sis | Inventario: `db/etl/35_basesis_indicadores_tmp.sql`, `tools/etl/r/inventario_baseSisIndicadores.R` | 2026‑12‑23, catálogo vacío: 2 749 columnas inventariadas desde 2024‑01 (27 de texto, 295 constantes, 2 427 numéricas con datos, 306 de ellas `@` no contables), 28 s; 7 de 7 pruebas | Pendiente: aplicar `35` y correr el inventario contra el catálogo real; luego la decisión de negocio sobre `C_CARGAR` y `D_PENDIENTE` |
 | base_sector | — | — | Pendiente |
 
 Cambio frente al plan: `TmpBaseSis` guarda solo `FechaID`, `RUC`, `cuenta` y `Saldo`; los datos de la entidad (`Tipoentidad`, `segmento`, `Tamano`, `Nom_Efi`…) van una vez por entidad y mes a `TmpBaseSisEntidad`, para no repetirlos en las 1.989 filas de cuentas. Las 364 columnas `@` con código no numérico se anotan como `CUENTA_NO_CONTABLE` y quedan para los indicadores.
